@@ -2,6 +2,7 @@ import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, u
 import {
   AlertCircle,
   ArrowDown,
+  ArrowLeft,
   BookMarked,
   Bot,
   Brain,
@@ -46,6 +47,7 @@ import type {
   AgentEngine,
   AgentRoleConfig,
   HostMetrics,
+  HubNodeInfo,
   LocalRunInfo,
   MessageRecord,
   PendingApproval,
@@ -55,6 +57,7 @@ import type {
   ProjectFileEntry,
   ProjectInfo,
   PromptTemplate,
+  ReasoningEffort,
   SearchHit,
   SyncBackendMode,
   SyncSessionInfo,
@@ -63,7 +66,7 @@ import type {
   WsServerEvent,
 } from '@taildeck/shared';
 import { buildRemoteDevPath, sanitizeSlug } from '@taildeck/shared';
-import { api, buildWsUrl, type BootstrapPayload, UnauthorizedError } from './api';
+import { api, buildWsUrl, type BootstrapPayload, NodeTokenRequiredError, UnauthorizedError } from './api';
 import type { CommandAction } from './components/CommandPalette';
 import { GitPanel } from './components/GitPanel';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
@@ -300,8 +303,16 @@ const MessageItem = memo(function MessageItem({
   );
 });
 
-export default function App() {
+interface AppProps {
+  hubNode?: HubNodeInfo | null;
+  onOpenHub?: () => void;
+  onConfigureHubNodeToken?: () => void;
+}
+
+export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: AppProps = {}) {
   const [authRequired, setAuthRequired] = useState(false);
+  const [nodeTokenMissing, setNodeTokenMissing] = useState<string | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState('');
   const [boot, setBoot] = useState<BootstrapPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -355,6 +366,8 @@ export default function App() {
   const [attachedImages, setAttachedImages] = useState<Array<{ path: string; fileName: string; previewUrl: string }>>([]);
   const [selectedHostId, setSelectedHostId] = useState('');
   const [selectedEngine, setSelectedEngine] = useState<AgentEngine>('claude');
+  const [selectedModel, setSelectedModel] = useState('');
+  const [selectedEffort, setSelectedEffort] = useState<ReasoningEffort | ''>('');
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('acceptEdits');
   const [syncMode, setSyncMode] = useState<SyncBackendMode>('mutagen');
@@ -440,10 +453,14 @@ export default function App() {
         .then((m) => setMetrics(m.metrics))
         .catch(() => undefined);
     } catch (err) {
-      if (err instanceof UnauthorizedError) {
+      if (err instanceof NodeTokenRequiredError) {
+        setNodeTokenMissing(err.message);
+      } else if (err instanceof UnauthorizedError) {
         setAuthRequired(true);
       } else {
-        toast(err instanceof Error ? err.message : '初始化失败', 'error');
+        const msg = err instanceof Error ? err.message : '初始化失败';
+        setBootError(msg);
+        toast(msg, 'error');
       }
     } finally {
       setLoading(false);
@@ -686,6 +703,8 @@ export default function App() {
         worktreeSlug: activeWorktreeSlug,
         hostId: selectedEngine === 'local-claude' ? 'local' : selectedHostId,
         engine: selectedEngine,
+        model: selectedModel.trim() || undefined,
+        effort: selectedEffort || undefined,
         permissionPolicy,
       });
       setThreads((prev) => upsertThread(prev, res.thread));
@@ -904,6 +923,8 @@ export default function App() {
         worktreeSlug: activeWorktreeSlug,
         hostId: selectedEngine === 'local-claude' ? 'local' : selectedHostId,
         engine: selectedEngine,
+        model: selectedModel.trim() || undefined,
+        effort: selectedEffort || undefined,
         permissionPolicy,
       });
       setThreads((prev) => upsertThread(prev, created.thread));
@@ -925,6 +946,8 @@ export default function App() {
         prompt: text,
         hostId: selectedEngine === 'local-claude' ? 'local' : selectedHostId,
         engine: selectedEngine,
+        model: selectedModel.trim() || undefined,
+        effort: selectedEffort || undefined,
         permissionPolicy,
         roleId: selectedRoleId || undefined,
         withGit: withGitSync,
@@ -1127,13 +1150,55 @@ export default function App() {
 
   const activeThreadApprovals = pendingApprovals.filter((a) => a.threadId === selectedThreadId);
 
+  if (nodeTokenMissing) {
+    return (
+      <div className="h-dvh-screen safe-top safe-bottom flex items-center justify-center bg-[#0b0f17] p-4">
+        <div className="w-full max-w-md rounded-2xl border border-amber-500/40 bg-[#111827] p-6 shadow-2xl">
+          <div className="mb-3 flex items-center gap-2 text-base font-semibold text-amber-200">
+            <Lock className="h-5 w-5 text-amber-400" />
+            需要配置该机器的 TailDeck Token
+          </div>
+          <p className="mb-4 text-xs leading-5 text-slate-300">{nodeTokenMissing}</p>
+          <div className="flex gap-2">
+            {onConfigureHubNodeToken && (
+              <button
+                onClick={onConfigureHubNodeToken}
+                className="flex-1 rounded-lg bg-sky-600 py-2 text-xs font-semibold text-white hover:bg-sky-500"
+              >
+                去填写节点 Token
+              </button>
+            )}
+            {onOpenHub && (
+              <button
+                onClick={onOpenHub}
+                className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                返回机器列表
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (authRequired) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0b0f17] p-4">
+      <div className="h-dvh-screen safe-top safe-bottom flex items-center justify-center bg-[#0b0f17] p-4">
         <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-[#111827] p-6 shadow-2xl">
-          <div className="mb-4 flex items-center gap-2 text-lg font-semibold text-white">
-            <Lock className="h-5 w-5 text-sky-400" />
-            TailDeck 访问验证
+          <div className="mb-4 flex items-center justify-between">
+            <div className="flex items-center gap-2 text-lg font-semibold text-white">
+              <Lock className="h-5 w-5 text-sky-400" />
+              TailDeck 访问验证
+            </div>
+            {onOpenHub && (
+              <button
+                onClick={onOpenHub}
+                className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                切换连接
+              </button>
+            )}
           </div>
           <p className="mb-4 text-xs leading-5 text-slate-400">
             请输入启动终端打印的访问令牌（Token），或直接通过带 <code className="text-sky-300">?token=...</code> 的 Tailscale 链接访问。
@@ -1175,17 +1240,51 @@ export default function App() {
 
   if (loading || !boot) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0b0f17] text-sm text-slate-400">
-        正在加载 TailDeck 跨平台控制面...
+      <div className="h-dvh-screen safe-top safe-bottom flex flex-col items-center justify-center gap-3 bg-[#0b0f17] p-4 text-center text-sm text-slate-400">
+        <div>{bootError ? `连接失败：${bootError}` : `正在连接 ${hubNode ? `${hubNode.name} 的 TailDeck` : 'TailDeck 跨平台控制面'}...`}</div>
+        {(bootError || onOpenHub) && (
+          <div className="flex gap-2">
+            {bootError && (
+              <button
+                onClick={() => {
+                  setBootError(null);
+                  setLoading(true);
+                  void loadBootstrap();
+                }}
+                className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+              >
+                重试
+              </button>
+            )}
+            {onOpenHub && (
+              <button
+                onClick={onOpenHub}
+                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+              >
+                返回在线机器列表
+              </button>
+            )}
+          </div>
+        )}
       </div>
     );
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#0b0f17] text-slate-100">
+    <div className="h-dvh-screen flex flex-col overflow-hidden bg-[#0b0f17] text-slate-100">
       {/* Top Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-slate-800/90 bg-[#0e1420] px-3">
+      <header className="safe-top flex min-h-12 shrink-0 items-center justify-between gap-2 border-b border-slate-800/90 bg-[#0e1420] px-3 py-1.5">
         <div className="flex items-center gap-2">
+          {onOpenHub && (
+            <button
+              onClick={onOpenHub}
+              className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+              title="切换其他在线机器或返回 Hub"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span className="max-w-[84px] truncate">{hubNode ? hubNode.name : 'Hub'}</span>
+            </button>
+          )}
           <button
             onClick={() => setLeftCollapsed((v) => !v)}
             className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white lg:inline-flex"
@@ -2076,6 +2175,26 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      value={selectedModel}
+                      onChange={(e) => setSelectedModel(e.target.value)}
+                      placeholder="默认模型"
+                      title="可选覆盖模型 ID（如 claude-opus-5-6 / gpt-6.3-astra，留空使用主机/角色默认）"
+                      className="w-28 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-200 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    />
+                    <select
+                      value={selectedEffort}
+                      onChange={(e) => setSelectedEffort(e.target.value as ReasoningEffort | '')}
+                      title="推理强度 (--effort)"
+                      className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+                    >
+                      <option value="">effort:默认</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                      <option value="xhigh">xhigh</option>
+                      <option value="max">max</option>
+                    </select>
                     <select
                       value={permissionPolicy}
                       onChange={(e) => setPermissionPolicy(e.target.value as PermissionPolicy)}
@@ -2397,7 +2516,7 @@ export default function App() {
       </div>
 
       {/* Mobile Bottom Nav */}
-      <nav className="flex h-12 shrink-0 items-center justify-around border-t border-slate-800 bg-[#0e1420] text-[11px] lg:hidden">
+      <nav className="safe-bottom flex min-h-12 shrink-0 items-center justify-around border-t border-slate-800 bg-[#0e1420] text-[11px] lg:hidden">
         {[
           { id: 'projects', label: '项目', icon: FolderGit2 },
           { id: 'chat', label: '对话', icon: MessageSquare },

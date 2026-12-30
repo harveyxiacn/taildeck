@@ -143,6 +143,15 @@ export class ConfigManager {
           ? parsed.syncIgnores.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim())
           : undefined,
         theme: parsed.theme && typeof parsed.theme.id === 'string' ? parsed.theme : undefined,
+        hub:
+          parsed.hub && typeof parsed.hub.url === 'string' && typeof parsed.hub.secret === 'string'
+            ? {
+                url: parsed.hub.url.trim().replace(/\/+$/, ''),
+                secret: parsed.hub.secret.trim(),
+                autoRegister: parsed.hub.autoRegister !== false,
+                nodeId: typeof parsed.hub.nodeId === 'string' ? parsed.hub.nodeId.trim() || undefined : undefined,
+              }
+            : undefined,
       };
       return merged;
     } catch {

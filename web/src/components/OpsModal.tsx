@@ -52,6 +52,11 @@ export const OpsModal: React.FC<OpsModalProps> = ({
   const [newHostSsh, setNewHostSsh] = useState('');
   const [newHostUser, setNewHostUser] = useState('ubuntu');
   const [newHostRole, setNewHostRole] = useState<'dev' | 'prod'>('dev');
+  const [hubUrl, setHubUrl] = useState(config.hub?.url || '');
+  const [hubSecret, setHubSecret] = useState(config.hub?.secret || '');
+  const [hubNodeId, setHubNodeId] = useState(config.hub?.nodeId || '');
+  const [hubAutoRegister, setHubAutoRegister] = useState(config.hub?.autoRegister !== false);
+  const [savingHub, setSavingHub] = useState(false);
 
   if (!open) return null;
 
@@ -329,6 +334,75 @@ export const OpsModal: React.FC<OpsModalProps> = ({
                     />
                     新建同步默认携带 .git（方便远端 Agent 看 git diff）
                   </label>
+                </div>
+              </div>
+
+              {/* Self-hosted TailDeck Hub remote gateway config */}
+              <div className="rounded-xl border border-slate-800 bg-[#111827] p-3.5">
+                <div className="mb-1.5 font-semibold text-slate-100">自建 TailDeck Hub 远程网关（外网手机 APK 访问）</div>
+                <div className="mb-3 text-[11px] text-slate-400">
+                  在任意你自己的 VPS 上部署 <code className="text-sky-300">taildeck-hub</code> 并绑定你自己的域名后，在此填入地址与管理员密钥，本机 TailDeck 将每 30 秒自动向你的 Hub 注册在线状态与令牌，出门在外用手机 APK 无需开启手机 Tailscale 即可直连本工作站。
+                </div>
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <input
+                    value={hubUrl}
+                    onChange={(e) => setHubUrl(e.target.value)}
+                    placeholder="Hub 域名 (如 https://taildeck.example.com)"
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                  <input
+                    type="password"
+                    value={hubSecret}
+                    onChange={(e) => setHubSecret(e.target.value)}
+                    placeholder="Hub Admin Secret"
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                  <input
+                    value={hubNodeId}
+                    onChange={(e) => setHubNodeId(e.target.value)}
+                    placeholder={`节点名 (可选，默认 ${platform.workstationId})`}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={hubAutoRegister}
+                      onChange={(e) => setHubAutoRegister(e.target.checked)}
+                    />
+                    启动后自动向我的 Hub 心跳注册
+                  </label>
+                  <button
+                    disabled={savingHub}
+                    onClick={async () => {
+                      setSavingHub(true);
+                      try {
+                        const cleanUrl = hubUrl.trim().replace(/\/+$/, '');
+                        const cleanSecret = hubSecret.trim();
+                        const res = await api.updateConfig({
+                          hub:
+                            cleanUrl && cleanSecret
+                              ? {
+                                  url: cleanUrl,
+                                  secret: cleanSecret,
+                                  autoRegister: hubAutoRegister,
+                                  nodeId: hubNodeId.trim() || undefined,
+                                }
+                              : undefined,
+                        });
+                        onConfigUpdated(res.config);
+                        onToast(cleanUrl && cleanSecret ? '已保存 Hub 自动注册配置（重启或等待 30s 生效）' : '已清除 Hub 配置', 'success');
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : '保存失败', 'error');
+                      } finally {
+                        setSavingHub(false);
+                      }
+                    }}
+                    className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    {savingHub ? '保存中...' : '保存 Hub 配置'}
+                  </button>
                 </div>
               </div>
 

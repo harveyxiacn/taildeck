@@ -21,6 +21,18 @@ export const DEFAULT_IGNORES = [
   'build',
   'target',
   '.cache',
+  '.cache/shots',
+  'shots',
+  '.turbo',
+  '.parcel-cache',
+  '.vite',
+  'coverage',
+  '.nyc_output',
+  'playwright-report',
+  'test-results',
+  '.pnpm-store',
+  '*.tsbuildinfo',
+  '.taildeck-images',
   '*.log',
   '*.mp4',
   '*.mov',
@@ -328,21 +340,28 @@ export class MutagenManager {
     const ignores = loadProjectIgnores(resolvedLocal, input.extraIgnores);
     const ignoresHash = computeIgnoresHash(ignores);
 
-    const existing = (await this.listSessions()).find(
+    const existing = (await this.listSessions(true)).find(
       (s) => s.name === sessionName || (path.resolve(s.localPath) === resolvedLocal && s.hostId === input.host.id)
     );
-    if (existing && input.forceRecreate) {
+    const stale =
+      Boolean(existing) &&
+      (Boolean(input.forceRecreate) ||
+        existing!.ignoresHash !== ignoresHash ||
+        existing!.withGit !== Boolean(input.withGit) ||
+        !existing!.remotePath.endsWith(`:${remoteDir}`));
+    if (existing && stale) {
       await this.stopSync(existing.name, { cleanRemote: false });
     } else if (existing) {
       if (existing.paused) {
         await this.resumeSync(existing.name);
       }
-      if (existing.status === 'Watching for changes') {
-        await this.flushSync(existing.name, { timeoutMs: input.flushTimeoutMs ?? 120_000 });
-        const updated = (await this.listSessions(true)).find((s) => s.identifier === existing.identifier);
-        return updated || existing;
+      const refreshed = (await this.listSessions(true)).find((s) => s.identifier === existing.identifier) || existing;
+      if (refreshed.status === 'Watching for changes') {
+        await this.flushSync(refreshed.name, { timeoutMs: input.flushTimeoutMs ?? 120_000 });
+        const updated = (await this.listSessions(true)).find((s) => s.identifier === refreshed.identifier);
+        return updated || refreshed;
       }
-      return this.waitForInitialSync(existing.name, {
+      return this.waitForInitialSync(refreshed.name, {
         timeoutMs: input.initialSyncTimeoutMs ?? 600_000,
         onProgress: input.onProgress,
         isAborted: input.isAborted,
@@ -352,9 +371,12 @@ export class MutagenManager {
     await this.ensureDaemon();
 
     const ssh = this.getSshBin();
+    const quotedRemoteParent = remoteParent.startsWith('~/')
+      ? `"$HOME/${remoteParent.slice(2).replace(/(["\\$`])/g, '\\$1')}"`
+      : shQuote(remoteParent);
     const mkRes = await execBin(
       ssh,
-      ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', input.host.sshHost, `mkdir -p ${remoteParent}`],
+      ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', input.host.sshHost, `mkdir -p ${quotedRemoteParent}`],
       { timeoutMs: 15000 }
     );
     if (mkRes.code !== 0) {

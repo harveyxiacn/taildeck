@@ -3,6 +3,9 @@ dist/
 build/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
+mobile/android/
+mobile/keystore.jks
+*.apk
 *.log
 *.sqlite
 *.sqlite-wal

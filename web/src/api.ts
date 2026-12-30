@@ -8,6 +8,10 @@ import type {
   GitStatusPayload,
   HostConfig,
   HostMetrics,
+  HubDeviceRecord,
+  HubMachineMetrics,
+  HubNodeInfo,
+  HubPairingCode,
   LocalRunInfo,
   MachineToolScanResult,
   MessageRecord,
@@ -21,6 +25,7 @@ import type {
   ProjectInfo,
   ProjectMemoryRecord,
   PromptTemplate,
+  ReasoningEffort,
   SearchHit,
   SyncBackendMode,
   SyncSessionInfo,
@@ -47,9 +52,155 @@ export interface BootstrapPayload {
   localRuns: Array<LocalRunInfo & { output: string }>;
 }
 
+export interface ConnectionProfile {
+  id?: string;
+  label?: string;
+  mode: 'direct' | 'hub';
+  baseUrl: string;
+  token: string;
+  activeNodeId?: string;
+}
+
+export interface SavedServerProfile extends ConnectionProfile {
+  id: string;
+  label: string;
+  updatedAt: string;
+}
+
+// Universal APK leaves this empty by default; optional build-time override via VITE_DEFAULT_HUB_URL
+export const DEFAULT_HUB_URL = ((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEFAULT_HUB_URL || '').trim();
+
 const TOKEN_STORAGE_KEY = 'taildeck_token';
+const CONNECTION_STORAGE_KEY = 'taildeck_connection_v1';
+const SAVED_PROFILES_STORAGE_KEY = 'taildeck_saved_profiles_v1';
+
+export function parsePairingInput(raw: string): { hubUrl?: string; code?: string } {
+  const text = raw.trim();
+  if (!text) return {};
+  if (/^taildeck:\/\/pair/i.test(text) || /^https?:\/\/.+[?&]code=/i.test(text)) {
+    try {
+      const normalized = text.replace(/^taildeck:\/\/pair/i, 'https://pair.local');
+      const u = new URL(normalized);
+      const hub = u.searchParams.get('hub') || (!/^taildeck:/i.test(text) ? u.origin : '');
+      const code = u.searchParams.get('code') || '';
+      return {
+        hubUrl: hub ? normalizeBaseUrl(hub) : undefined,
+        code: code ? code.trim().toUpperCase() : undefined,
+      };
+    } catch {
+      return { code: text.toUpperCase() };
+    }
+  }
+  return { code: text.toUpperCase() };
+}
+
+export function listSavedProfiles(): SavedServerProfile[] {
+  try {
+    const raw = localStorage.getItem(SAVED_PROFILES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedServerProfile[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function upsertSavedProfile(profile: ConnectionProfile): SavedServerProfile {
+  const cleanBase = profile.baseUrl ? normalizeBaseUrl(profile.baseUrl) : '';
+  const id = profile.id || `${profile.mode}:${cleanBase || 'same-origin'}`;
+  let derivedLabel = profile.label?.trim();
+  if (!derivedLabel) {
+    try {
+      derivedLabel = cleanBase ? new URL(cleanBase).host : 'Current Hub';
+    } catch {
+      derivedLabel = cleanBase || 'TailDeck Hub';
+    }
+  }
+  const entry: SavedServerProfile = {
+    id,
+    label: derivedLabel,
+    mode: profile.mode,
+    baseUrl: cleanBase,
+    token: profile.token.trim(),
+    activeNodeId: profile.activeNodeId,
+    updatedAt: new Date().toISOString(),
+  };
+  const next = [entry, ...listSavedProfiles().filter((p) => p.id !== id)].slice(0, 12);
+  localStorage.setItem(SAVED_PROFILES_STORAGE_KEY, JSON.stringify(next));
+  return entry;
+}
+
+export function removeSavedProfile(profileId: string): SavedServerProfile[] {
+  const next = listSavedProfiles().filter((p) => p.id !== profileId);
+  localStorage.setItem(SAVED_PROFILES_STORAGE_KEY, JSON.stringify(next));
+  return next;
+}
+
+export function isCapacitorNative(): boolean {
+  if (typeof window === 'undefined') return false;
+  const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+  return Boolean(cap?.isNativePlatform?.());
+}
+
+export function normalizeBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+export function getConnectionProfile(): ConnectionProfile | null {
+  try {
+    const raw = localStorage.getItem(CONNECTION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ConnectionProfile>;
+    if (parsed.mode !== 'direct' && parsed.mode !== 'hub') return null;
+    return {
+      mode: parsed.mode,
+      baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl.replace(/\/+$/, '') : '',
+      token: typeof parsed.token === 'string' ? parsed.token : '',
+      activeNodeId: typeof parsed.activeNodeId === 'string' && parsed.activeNodeId ? parsed.activeNodeId : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveConnectionProfile(profile: ConnectionProfile): void {
+  const clean: ConnectionProfile = {
+    id: profile.id,
+    label: profile.label,
+    mode: profile.mode,
+    baseUrl: profile.baseUrl ? normalizeBaseUrl(profile.baseUrl) : '',
+    token: profile.token.trim(),
+    activeNodeId: profile.activeNodeId?.trim() || undefined,
+  };
+  localStorage.setItem(CONNECTION_STORAGE_KEY, JSON.stringify(clean));
+  if (clean.token) {
+    upsertSavedProfile(clean);
+  }
+  if (clean.mode === 'direct' && clean.token) {
+    localStorage.setItem(TOKEN_STORAGE_KEY, clean.token);
+  }
+}
+
+export function patchConnectionProfile(patch: Partial<ConnectionProfile>): ConnectionProfile | null {
+  const current = getConnectionProfile();
+  if (!current) return null;
+  const next: ConnectionProfile = { ...current, ...patch };
+  saveConnectionProfile(next);
+  return next;
+}
+
+export function clearConnectionProfile(): void {
+  localStorage.removeItem(CONNECTION_STORAGE_KEY);
+}
 
 export function getSavedToken(): string {
+  const profile = getConnectionProfile();
+  if (profile?.token) {
+    return profile.token;
+  }
   const params = new URLSearchParams(window.location.search);
   const fromUrl = params.get('token');
   if (fromUrl) {
@@ -61,16 +212,51 @@ export function getSavedToken(): string {
 
 export function setSavedToken(token: string): void {
   localStorage.setItem(TOKEN_STORAGE_KEY, token);
-}
-
-export class UnauthorizedError extends Error {
-  constructor() {
-    super('Unauthorized');
+  const profile = getConnectionProfile();
+  if (profile && profile.mode === 'direct') {
+    saveConnectionProfile({ ...profile, token });
   }
 }
 
-async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
-  const token = getSavedToken();
+export class UnauthorizedError extends Error {
+  constructor(message = 'Unauthorized') {
+    super(message);
+  }
+}
+
+export class NodeTokenRequiredError extends Error {
+  readonly nodeId: string;
+  constructor(nodeId: string, message?: string) {
+    super(message || `节点 ${nodeId} 需要配置 TailDeck Token`);
+    this.nodeId = nodeId;
+  }
+}
+
+function getActiveBaseUrl(): string {
+  const profile = getConnectionProfile();
+  return profile?.baseUrl || '';
+}
+
+function resolveNodeApiPath(apiPath: string): string {
+  const profile = getConnectionProfile();
+  const base = profile?.baseUrl || '';
+  if (profile?.mode === 'hub' && profile.activeNodeId) {
+    return `${base}/n/${encodeURIComponent(profile.activeNodeId)}${apiPath}`;
+  }
+  return `${base}${apiPath}`;
+}
+
+function buildWsBase(httpBase: string): { origin: string; isCrossOrigin: boolean } {
+  if (httpBase) {
+    const u = new URL(httpBase);
+    const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+    return { origin: `${proto}//${u.host}`, isCrossOrigin: true };
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return { origin: `${proto}//${window.location.host}`, isCrossOrigin: false };
+}
+
+async function rawRequest<T>(fullUrl: string, token: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -78,23 +264,39 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  const res = await fetch(url, {
+  const isCrossOrigin = /^https?:\/\//i.test(fullUrl);
+  const res = await fetch(fullUrl, {
     ...init,
     headers,
-    credentials: 'include',
+    credentials: isCrossOrigin ? 'omit' : 'include',
   });
+  const data = (await res.json().catch(() => ({}))) as {
+    message?: string;
+    error?: string;
+    nodeId?: string;
+  };
   if (res.status === 401) {
-    throw new UnauthorizedError();
+    if (data.error === 'NODE_TOKEN_REQUIRED' && data.nodeId) {
+      throw new NodeTokenRequiredError(data.nodeId, data.message);
+    }
+    throw new UnauthorizedError(data.message || data.error || 'Unauthorized');
   }
-  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { message?: string; error?: string }).message || (data as { error?: string }).error || `HTTP ${res.status}`);
+    throw new Error(data.message || data.error || `HTTP ${res.status}`);
   }
   return data as T;
 }
 
+async function request<T>(apiPath: string, init: RequestInit = {}): Promise<T> {
+  const token = getSavedToken();
+  const fullUrl = resolveNodeApiPath(apiPath);
+  return rawRequest<T>(fullUrl, token, init);
+}
+
 export function buildWsUrl(wsPath: string, query: Record<string, string | undefined> = {}): string {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const profile = getConnectionProfile();
+  const { origin } = buildWsBase(profile?.baseUrl || '');
+  const prefix = profile?.mode === 'hub' && profile.activeNodeId ? `/n/${encodeURIComponent(profile.activeNodeId)}` : '';
   const params = new URLSearchParams();
   const token = getSavedToken();
   if (token) params.set('token', token);
@@ -102,8 +304,144 @@ export function buildWsUrl(wsPath: string, query: Record<string, string | undefi
     if (v !== undefined && v !== '') params.set(k, v);
   }
   const qs = params.toString();
-  return `${proto}//${window.location.host}${wsPath}${qs ? `?${qs}` : ''}`;
+  return `${origin}${prefix}${wsPath}${qs ? `?${qs}` : ''}`;
 }
+
+export const hubApi = {
+  probeHealth: async (baseUrl = ''): Promise<{ ok: boolean; mode?: string; publicUrl?: string; hostname?: string } | null> => {
+    try {
+      const prefix = baseUrl ? normalizeBaseUrl(baseUrl) : '';
+      const res = await fetch(`${prefix}/hub/api/health`, {
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { ok?: boolean; mode?: string; publicUrl?: string; hostname?: string };
+      return data.ok && data.mode === 'hub' ? { ok: true, ...data } : null;
+    } catch {
+      return null;
+    }
+  },
+  login: async (baseUrl: string, secret: string, deviceName: string, platform: string) => {
+    const cleanBase = baseUrl ? normalizeBaseUrl(baseUrl) : '';
+    const res = await rawRequest<{ ok: boolean; token: string; device: HubDeviceRecord; publicUrl: string }>(
+      `${cleanBase}/hub/api/auth/login`,
+      '',
+      {
+        method: 'POST',
+        body: JSON.stringify({ secret, deviceName, platform }),
+      }
+    );
+    saveConnectionProfile({ mode: 'hub', baseUrl: cleanBase, token: res.token });
+    return res;
+  },
+  pair: async (baseUrl: string, code: string, deviceName: string, platform: string) => {
+    const cleanBase = baseUrl ? normalizeBaseUrl(baseUrl) : '';
+    const res = await rawRequest<{ ok: boolean; token: string; device: HubDeviceRecord; publicUrl: string }>(
+      `${cleanBase}/hub/api/auth/pair`,
+      '',
+      {
+        method: 'POST',
+        body: JSON.stringify({ code, deviceName, platform }),
+      }
+    );
+    saveConnectionProfile({ mode: 'hub', baseUrl: cleanBase, token: res.token });
+    return res;
+  },
+  createPairingCode: () => {
+    const base = getActiveBaseUrl();
+    return rawRequest<HubPairingCode>(`${base}/hub/api/auth/pairing-code`, getSavedToken(), {
+      method: 'POST',
+      body: '{}',
+    });
+  },
+  listNodes: (refresh = false) => {
+    const base = getActiveBaseUrl();
+    return rawRequest<{ nodes: HubNodeInfo[]; publicUrl: string; sshPublicKey: string | null }>(
+      `${base}/hub/api/nodes${refresh ? '?refresh=1' : ''}`,
+      getSavedToken()
+    );
+  },
+  updateNode: (
+    nodeId: string,
+    patch: {
+      label?: string;
+      taildeckPort?: number;
+      taildeckToken?: string;
+      sshUser?: string;
+      sshPort?: number;
+    }
+  ) => {
+    const base = getActiveBaseUrl();
+    return rawRequest<{ ok: boolean; nodes: HubNodeInfo[] }>(
+      `${base}/hub/api/nodes/${encodeURIComponent(nodeId)}`,
+      getSavedToken(),
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    );
+  },
+  addNode: (body: {
+    label: string;
+    host: string;
+    os?: string;
+    taildeckPort?: number;
+    taildeckToken?: string;
+    sshUser?: string;
+    sshPort?: number;
+  }) => {
+    const base = getActiveBaseUrl();
+    return rawRequest<{ ok: boolean; nodeId: string; nodes: HubNodeInfo[] }>(
+      `${base}/hub/api/nodes`,
+      getSavedToken(),
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }
+    );
+  },
+  deleteNode: (nodeId: string) => {
+    const base = getActiveBaseUrl();
+    return rawRequest<{ ok: boolean; nodes: HubNodeInfo[] }>(
+      `${base}/hub/api/nodes/${encodeURIComponent(nodeId)}`,
+      getSavedToken(),
+      {
+        method: 'DELETE',
+      }
+    );
+  },
+  getMachineMetrics: (nodeId: string) => {
+    const base = getActiveBaseUrl();
+    return rawRequest<{ metrics: HubMachineMetrics }>(
+      `${base}/hub/api/machines/${encodeURIComponent(nodeId)}/metrics`,
+      getSavedToken()
+    );
+  },
+  listDevices: () => {
+    const base = getActiveBaseUrl();
+    return rawRequest<{ devices: HubDeviceRecord[] }>(`${base}/hub/api/devices`, getSavedToken());
+  },
+  revokeDevice: (deviceId: string) => {
+    const base = getActiveBaseUrl();
+    return rawRequest<{ ok: boolean; devices: HubDeviceRecord[] }>(
+      `${base}/hub/api/devices/${encodeURIComponent(deviceId)}`,
+      getSavedToken(),
+      { method: 'DELETE' }
+    );
+  },
+  buildDirectSshWsUrl: (nodeId: string, query: Record<string, string | undefined> = {}) => {
+    const base = getActiveBaseUrl();
+    const { origin } = buildWsBase(base);
+    const params = new URLSearchParams();
+    params.set('nodeId', nodeId);
+    const token = getSavedToken();
+    if (token) params.set('token', token);
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && v !== '') params.set(k, v);
+    }
+    return `${origin}/hub/ws/ssh?${params.toString()}`;
+  },
+};
 
 export const api = {
   login: async (token: string) => {
@@ -257,6 +595,8 @@ export const api = {
     title?: string;
     hostId?: string;
     engine?: AgentEngine;
+    model?: string;
+    effort?: ReasoningEffort;
     permissionPolicy?: PermissionPolicy;
   }) => request<{ thread: ThreadRecord }>('/api/threads', { method: 'POST', body: JSON.stringify(body) }),
   updateThread: (id: string, body: Partial<ThreadRecord>) =>
@@ -275,7 +615,7 @@ export const api = {
     const token = getSavedToken();
     const p = new URLSearchParams({ format });
     if (token) p.set('token', token);
-    return `/api/threads/${encodeURIComponent(threadId)}/export?${p.toString()}`;
+    return `${resolveNodeApiPath(`/api/threads/${encodeURIComponent(threadId)}/export`)}?${p.toString()}`;
   },
   summarizeThread: (threadId: string) =>
     request<{ title: string }>(`/api/threads/${encodeURIComponent(threadId)}/summary`, { method: 'POST', body: '{}' }),
@@ -285,6 +625,8 @@ export const api = {
       prompt: string;
       hostId?: string;
       engine?: AgentEngine;
+      model?: string;
+      effort?: ReasoningEffort;
       permissionPolicy?: PermissionPolicy;
       roleId?: string;
       withGit?: boolean;

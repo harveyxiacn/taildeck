@@ -1,0 +1,20 @@
+{
+  "name": "taildeck-mobile",
+  "version": "0.2.2",
+  "private": true,
+  "description": "TailDeck Android APK client powered by Capacitor",
+  "scripts": {
+    "sync": "cap sync android",
+    "build:apk": "bash ./build-apk.sh"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.4.3",
+    "@capacitor/app": "^7.1.0",
+    "@capacitor/core": "^7.4.3",
+    "@capacitor/keyboard": "^7.0.3",
+    "@capacitor/status-bar": "^7.0.3"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.4.3"
+  }
+}

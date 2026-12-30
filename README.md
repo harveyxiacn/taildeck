@@ -46,8 +46,23 @@ taildeck service uninstall
 
 见 [desktop/README.md](./desktop/README.md)（支持 macOS `.app`/`.dmg`、Windows `.msi`/`.exe`、Ubuntu `.deb`/`.AppImage`、Arch/CachyOS `PKGBUILD`）。
 
+### 5. 自建 TailDeck Hub 与通用 Android APK（出门在外免开手机 Tailscale）
+
+每个用户都可以在自己的任意 Linux VPS 上部署开源的 `taildeck-hub` 并绑定自己的域名（支持 Cloudflare Tunnel / Caddy / Nginx），让手机直接安装同一份**零硬编码通用 Android APK** 访问自己 Tailscale 局域网（或自定义 SSH/WireGuard 主机）里的所有在线工作站与服务器：
+
+```bash
+# 在你自己的 VPS 上一键安装 Hub：
+./scripts/install-hub.sh --domain https://taildeck.yourdomain.com --port 4395
+
+# 生成 10 分钟有效的一次性手机配对码 / 配对串：
+taildeck-hub pair
+```
+
+完整部署与本地编译 APK 指南见 [mobile/README.md](./mobile/README.md)。
+
 ## 文档与许可
 
 - 架构设计：[ARCHITECTURE.md](./ARCHITECTURE.md)
 - 桌面端打包：[desktop/README.md](./desktop/README.md)
+- 自建 Hub 与通用 Android APK：[mobile/README.md](./mobile/README.md)
 - License：[MIT](./LICENSE)

@@ -3,6 +3,7 @@ export type HostRole = 'dev' | 'prod';
 export type PermissionPolicy = 'default' | 'acceptEdits' | 'bypass' | 'host-approve';
 export type SyncBackendMode = 'mutagen' | 'git-native';
 export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface OpsCommand {
   id: string;
@@ -22,6 +23,10 @@ export interface HostConfig {
   remoteDevRoot: string;
   remoteStateRoot?: string;
   defaultEngine: AgentEngine;
+  claudeModel?: string;
+  claudeEffort?: ReasoningEffort;
+  codexModel?: string;
+  codexEffort?: ReasoningEffort;
   rexEnabled: boolean;
   notes?: string;
   opsCommands: OpsCommand[];
@@ -116,6 +121,8 @@ export interface ThreadRecord {
   title: string;
   hostId: string;
   engine: AgentEngine;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
   remoteSessionId?: string | null;
   permissionPolicy: PermissionPolicy;
   pinned?: boolean;
@@ -237,6 +244,8 @@ export interface AgentRoleConfig {
   description: string;
   hostId: string; // 'local' or VPS hostId
   engine: AgentEngine;
+  model?: string;
+  effort?: ReasoningEffort;
   systemPrompt: string;
   permissionPolicy: PermissionPolicy;
   color: 'sky' | 'emerald' | 'amber' | 'violet' | 'rose';
@@ -250,6 +259,8 @@ export interface PipelineStepSpec {
   roleId?: string;
   hostId: string;
   engine: AgentEngine;
+  model?: string;
+  effort?: ReasoningEffort;
   promptTemplate: string;
   permissionPolicy?: PermissionPolicy;
 }
@@ -432,6 +443,13 @@ export interface ThemePreference {
   terminalFontSize?: number;
 }
 
+export interface TailDeckHubClientConfig {
+  url: string;
+  secret: string;
+  autoRegister: boolean;
+  nodeId?: string;
+}
+
 export interface TailDeckConfig {
   port: number;
   bindTailscale: boolean;
@@ -444,6 +462,68 @@ export interface TailDeckConfig {
   defaultWithGit: boolean;
   syncIgnores?: string[];
   theme?: ThemePreference;
+  hub?: TailDeckHubClientConfig;
+}
+
+export interface HubNodeInfo {
+  id: string;
+  name: string;
+  hostname: string;
+  dnsName?: string;
+  os: string;
+  tailscaleIp: string;
+  online: boolean;
+  lastSeen?: string;
+  taildeckReachable: boolean;
+  taildeckPort: number;
+  taildeckWorkstationId?: string;
+  hasToken: boolean;
+  sshReachable: boolean;
+  sshUser?: string;
+  sshPort: number;
+  isSelf?: boolean;
+  isCustom?: boolean;
+  latencyMs?: number;
+  runningThreads?: number;
+  pendingApprovals?: number;
+  lastRegisteredAt?: string;
+}
+
+export interface HubDeviceRecord {
+  id: string;
+  name: string;
+  platform: string;
+  createdAt: string;
+  lastUsedAt: string;
+}
+
+export interface HubPairingCode {
+  code: string;
+  expiresAt: string;
+  hubUrl: string;
+  pairUri: string;
+}
+
+export interface HubMachineMetrics {
+  nodeId: string;
+  online: boolean;
+  hostname?: string;
+  user?: string;
+  osPretty?: string;
+  arch?: string;
+  uptime?: string;
+  loadAvg?: string;
+  memSummary?: string;
+  diskUsed?: string;
+  diskTotal?: string;
+  diskAvail?: string;
+  diskPct?: number;
+  claudeVersion?: string;
+  codexVersion?: string;
+  tmuxVersion?: string;
+  checkedAt: string;
+  error?: string;
+  sshPublicKey?: string;
 }
 
 export interface SearchHit {

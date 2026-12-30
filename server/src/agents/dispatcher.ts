@@ -10,6 +10,7 @@ import type {
   MessageRecord,
   PendingApproval,
   PermissionPolicy,
+  ReasoningEffort,
   RiskLevel,
   SyncBackendMode,
   ThreadRecord,
@@ -25,7 +26,34 @@ import type { GitNativeSyncManager } from '../sync/gitNative.js';
 import type { MutagenManager } from '../sync/mutagen.js';
 import { assessToolRisk } from './riskPolicy.js';
 
+const VALID_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh', 'max']);
+
+export function normalizeModel(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^[a-zA-Z0-9._:/\[\]-]{1,120}$/.test(trimmed)) {
+    throw new Error(`非法的模型名称: ${trimmed}`);
+  }
+  return trimmed;
+}
+
+export function normalizeEffort(raw?: string | null): ReasoningEffort | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const lower = raw.trim().toLowerCase() as ReasoningEffort;
+  if (!lower) return undefined;
+  if (!VALID_EFFORTS.has(lower)) {
+    throw new Error(`非法的推理强度: ${raw}（仅支持 low / medium / high / xhigh / max）`);
+  }
+  return lower;
+}
+
 export function quoteRemotePath(remotePath: string): string {
+  if (remotePath === '~') return '"$HOME"';
+  if (remotePath.startsWith('~/')) {
+    const rest = remotePath.slice(2).replace(/(["\\$`])/g, '\\$1');
+    return `"$HOME/${rest}"`;
+  }
   if (remotePath.startsWith('$HOME/')) {
     const rest = remotePath.slice('$HOME/'.length).replace(/(["\\$`])/g, '\\$1');
     return `"$HOME/${rest}"`;
@@ -71,8 +99,13 @@ export function buildClaudeRemoteCommand(options: {
   policy: PermissionPolicy;
   threadId: string;
   remoteStateRoot?: string;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
 }): string {
   const { remoteDir, prompt, resumeId, policy, threadId, remoteStateRoot } = options;
+  const safeModel = normalizeModel(options.model);
+  const safeEffort = normalizeEffort(options.effort);
+  const safeRemoteDir = quoteRemotePath(remoteDir);
   const walBootstrap = buildRemoteWalBootstrap(threadId, remoteStateRoot);
   const parts: string[] = [
     'claude',
@@ -82,12 +115,18 @@ export function buildClaudeRemoteCommand(options: {
     '--verbose',
     '--include-partial-messages',
   ];
+  if (safeModel) {
+    parts.push('--model', shQuote(safeModel));
+  }
+  if (safeEffort) {
+    parts.push('--effort', shQuote(safeEffort));
+  }
   if (resumeId) {
     parts.push('--resume', shQuote(resumeId));
   }
   if (policy === 'host-approve') {
     parts.push('--input-format', 'stream-json', '--permission-prompt-tool', 'stdio');
-    const inner = `set -o pipefail; ${walBootstrap}; cd ${remoteDir} && printf "__TAILDECK_CWD__:%s\\n" "$PWD" >&2 && ${parts.join(' ')} | tee "$WAL_FILE"`;
+    const inner = `set -o pipefail; ${walBootstrap}; cd ${safeRemoteDir} && printf "__TAILDECK_CWD__:%s\\n" "$PWD" >&2 && ${parts.join(' ')} | tee "$WAL_FILE"`;
     return `bash -lc ${shQuote(inner)}`;
   }
   if (policy === 'acceptEdits') {
@@ -96,7 +135,7 @@ export function buildClaudeRemoteCommand(options: {
     parts.push('--dangerously-skip-permissions');
   }
   parts.push(shQuote(prompt));
-  const inner = `set -o pipefail; ${walBootstrap}; cd ${remoteDir} && printf "__TAILDECK_CWD__:%s\\n" "$PWD" >&2 && (${parts.join(' ')} < /dev/null) | tee "$WAL_FILE"`;
+  const inner = `set -o pipefail; ${walBootstrap}; cd ${safeRemoteDir} && printf "__TAILDECK_CWD__:%s\\n" "$PWD" >&2 && (${parts.join(' ')} < /dev/null) | tee "$WAL_FILE"`;
   return `bash -lc ${shQuote(inner)}`;
 }
 
@@ -108,10 +147,21 @@ export function buildCodexRemoteCommand(options: {
   threadId: string;
   remoteStateRoot?: string;
   remoteImages?: string[];
+  model?: string | null;
+  effort?: ReasoningEffort | null;
 }): string {
   const { remoteDir, prompt, resumeId, policy, threadId, remoteStateRoot, remoteImages = [] } = options;
+  const safeModel = normalizeModel(options.model);
+  const safeEffort = normalizeEffort(options.effort);
+  const safeRemoteDir = quoteRemotePath(remoteDir);
   const walBootstrap = buildRemoteWalBootstrap(threadId, remoteStateRoot);
   const flags: string[] = ['--json', '--skip-git-repo-check'];
+  if (safeModel) {
+    flags.push('-m', shQuote(safeModel));
+  }
+  if (safeEffort) {
+    flags.push('--effort', shQuote(safeEffort));
+  }
   if (policy === 'bypass') {
     flags.push('--dangerously-bypass-approvals-and-sandbox');
   } else if (policy === 'acceptEdits') {
@@ -131,9 +181,9 @@ export function buildCodexRemoteCommand(options: {
   }
 
   const cmd = resumeId
-    ? `codex exec resume ${shQuote(resumeId)} ${flags.join(' ')} ${shQuote(prompt)} < /dev/null`
-    : `codex exec -C ${remoteDir} ${flags.join(' ')} ${shQuote(prompt)} < /dev/null`;
-  const inner = `set -o pipefail; ${walBootstrap}; cd ${remoteDir} && printf "__TAILDECK_CWD__:%s\\n" "$PWD" >&2 && (${cmd}) | tee "$WAL_FILE"`;
+    ? `codex exec resume ${flags.join(' ')} ${shQuote(resumeId)} ${shQuote(prompt)} < /dev/null`
+    : `codex exec -C ${safeRemoteDir} ${flags.join(' ')} ${shQuote(prompt)} < /dev/null`;
+  const inner = `set -o pipefail; ${walBootstrap}; cd ${safeRemoteDir} && printf "__TAILDECK_CWD__:%s\\n" "$PWD" >&2 && (${cmd}) | tee "$WAL_FILE"`;
   return `bash -lc ${shQuote(inner)}`;
 }
 
@@ -344,6 +394,8 @@ export class AgentDispatcher {
     overrideHostId?: string;
     overrideEngine?: AgentEngine;
     overridePolicy?: PermissionPolicy;
+    overrideModel?: string;
+    overrideEffort?: ReasoningEffort;
     roleId?: string;
     withGit?: boolean;
     syncMode?: SyncBackendMode;
@@ -406,13 +458,42 @@ export class AgentDispatcher {
     sections.push(basePrompt);
     const composedPrompt = sections.join('\n\n');
 
-    // If host or engine changed mid-thread, reset remoteSessionId so we don't try to resume across incompatible targets
+    // Resolve model & effort: explicit override > role > existing thread (if same target) > host defaults
     const switchedTarget = targetHostId !== existing.hostId || targetEngine !== existing.engine;
+    const hostDefaults =
+      host && targetEngine === 'claude'
+        ? { model: host.claudeModel, effort: host.claudeEffort }
+        : host && targetEngine === 'codex'
+          ? { model: host.codexModel, effort: host.codexEffort }
+          : {};
+    const resolvedModel = normalizeModel(
+      input.overrideModel !== undefined
+        ? input.overrideModel
+        : resolvedRole?.model !== undefined
+          ? resolvedRole.model
+          : switchedTarget
+            ? hostDefaults.model
+            : existing.model ?? hostDefaults.model
+    );
+    const resolvedEffort = normalizeEffort(
+      input.overrideEffort !== undefined
+        ? input.overrideEffort
+        : resolvedRole?.effort !== undefined
+          ? resolvedRole.effort
+          : switchedTarget
+            ? hostDefaults.effort
+            : existing.effort ?? hostDefaults.effort
+    );
+
+    const resetSession =
+      switchedTarget || (targetEngine === 'codex' && resolvedModel !== (existing.model || undefined));
     const updatedThread = this.store.updateThread(existing.id, {
       hostId: targetHostId,
       engine: targetEngine,
+      model: resolvedModel ?? null,
+      effort: resolvedEffort ?? null,
       permissionPolicy: policy,
-      remoteSessionId: switchedTarget ? null : existing.remoteSessionId,
+      remoteSessionId: resetSession ? null : existing.remoteSessionId,
       title:
         existing.title === '新会话' || existing.title === 'New Session'
           ? basePrompt.slice(0, 42)
@@ -422,6 +503,8 @@ export class AgentDispatcher {
     this.emitMessage(existing.id, 'user', 'text', input.prompt.trim(), {
       hostId: targetHostId,
       engine: targetEngine,
+      model: resolvedModel,
+      effort: resolvedEffort,
       roleId: resolvedRole?.id,
       roleSlug: resolvedRole?.slug,
       roleName: resolvedRole?.name,
@@ -442,6 +525,7 @@ export class AgentDispatcher {
       engine: targetEngine,
       aborted: false,
       startedAt: Date.now(),
+      lastModel: resolvedModel,
       workspaceRoot: isLocalEngine ? path.resolve(updatedThread.projectPath) : undefined,
       agentStarted: false,
       bytesRead: 0,
@@ -576,7 +660,7 @@ export class AgentDispatcher {
       const safeName = `${Date.now()}-${sanitizeSlug(path.basename(imgPath, path.extname(imgPath)))}${path.extname(imgPath) || '.png'}`;
       const remoteImgPath = `${remoteDir}/.taildeck-images/${safeName}`;
       const b64 = fs.readFileSync(imgPath).toString('base64');
-      const cmd = `mkdir -p ${remoteDir}/.taildeck-images && base64 -d > ${remoteImgPath}`;
+      const cmd = `mkdir -p ${quoteRemotePath(`${remoteDir}/.taildeck-images`)} && base64 -d > ${quoteRemotePath(remoteImgPath)}`;
       const res = await execBin(sshBin, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', host.sshHost, cmd], {
         input: b64,
         timeoutMs: 20000,
@@ -613,6 +697,12 @@ export class AgentDispatcher {
       this.emitMessage(thread.id, 'system', 'system', `正在本机直接运行 @local-claude（免同步，目录：${thread.projectPath}）...`);
       const useBidi = thread.permissionPolicy === 'host-approve';
       const args: string[] = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
+      if (thread.model) {
+        args.push('--model', thread.model);
+      }
+      if (thread.effort) {
+        args.push('--effort', thread.effort);
+      }
       if (thread.remoteSessionId) {
         args.push('--resume', thread.remoteSessionId);
       }
@@ -825,6 +915,8 @@ export class AgentDispatcher {
               policy: thread.permissionPolicy,
               threadId: thread.id,
               remoteStateRoot: host.remoteStateRoot,
+              model: thread.model,
+              effort: thread.effort,
             })
           : buildCodexRemoteCommand({
               remoteDir,
@@ -834,6 +926,8 @@ export class AgentDispatcher {
               threadId: thread.id,
               remoteStateRoot: host.remoteStateRoot,
               remoteImages,
+              model: thread.model,
+              effort: thread.effort,
             });
 
       const child = spawn(
@@ -1342,7 +1436,7 @@ export class AgentDispatcher {
           projectId: thread.projectId,
           hostId: thread.hostId,
           engine: thread.engine,
-          model: 'codex',
+          model: exec?.lastModel || thread.model || 'codex',
           inputTokens,
           cachedTokens,
           outputTokens,

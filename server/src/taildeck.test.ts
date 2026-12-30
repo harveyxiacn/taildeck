@@ -415,7 +415,7 @@ describe('P0/P1/P2 regressions', () => {
         threadId: 'th_1',
       });
 
-      assert.match(first, /codex exec -C ~\/dev-tmp\/mac\/proj/);
+      assert.match(first, /codex exec -C "\$HOME\/dev-tmp\/mac\/proj"/);
       assert.match(resumed, /codex exec resume /);
       assert.ok(!resumed.includes(' -s workspace-write'), `resume should not pass -s for policy=${policy}: ${resumed}`);
       if (policy === 'bypass') {
@@ -890,5 +890,46 @@ Status: Watching for changes
 `);
     assert.equal(parsed.length, 1);
     assert.equal(parsed[0].ignoresHash, h1);
+  });
+
+  it('passes validated --model and --effort to Claude and Codex commands and fixes Codex resume arg order', () => {
+    const claudeCmd = buildClaudeRemoteCommand({
+      remoteDir: '~/dev-tmp/mac/sanguo',
+      prompt: 'optimize combat',
+      resumeId: null,
+      policy: 'acceptEdits',
+      threadId: 'th_m1',
+      model: 'claude-opus-5-6',
+      effort: 'medium',
+    });
+    assert.ok(claudeCmd.includes('claude-opus-5-6') && claudeCmd.includes('--model'));
+    assert.ok(claudeCmd.includes('medium') && claudeCmd.includes('--effort'));
+    assert.match(claudeCmd, /cd "\$HOME\/dev-tmp\/mac\/sanguo"/);
+
+    const codexNew = buildCodexRemoteCommand({
+      remoteDir: '~/dev-tmp/mac/sanguo',
+      prompt: 'review physics',
+      resumeId: null,
+      policy: 'acceptEdits',
+      threadId: 'th_m2',
+      model: 'gpt-6.3-astra',
+      effort: 'medium',
+    });
+    assert.ok(codexNew.includes('gpt-6.3-astra') && codexNew.includes(' -m '));
+    assert.ok(codexNew.includes('medium') && codexNew.includes('--effort'));
+
+    const codexResume = buildCodexRemoteCommand({
+      remoteDir: '~/dev-tmp/mac/sanguo',
+      prompt: 'follow up',
+      resumeId: 'sess_abc',
+      policy: 'acceptEdits',
+      threadId: 'th_m3',
+      model: 'gpt-6.3-astra',
+      effort: 'medium',
+    });
+    const idxFlags = codexResume.indexOf('--effort');
+    const idxSess = codexResume.indexOf('sess_abc');
+    const idxPrompt = codexResume.indexOf('follow up');
+    assert.ok(idxFlags > 0 && idxSess > idxFlags && idxPrompt > idxSess, `expected flags before session before prompt: ${codexResume}`);
   });
 });

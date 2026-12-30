@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+if [ -z "${JAVA_HOME:-}" ] && [ -d "$HOME/.local/jdks/temurin-21/Contents/Home" ]; then
+  export JAVA_HOME="$HOME/.local/jdks/temurin-21/Contents/Home"
+fi
+
+if [ -z "${ANDROID_HOME:-}" ]; then
+  if [ -d "$HOME/Library/Android/sdk" ]; then
+    export ANDROID_HOME="$HOME/Library/Android/sdk"
+  elif [ -d "$HOME/Android/Sdk" ]; then
+    export ANDROID_HOME="$HOME/Android/Sdk"
+  fi
+fi
+
+export ANDROID_SDK_ROOT="${ANDROID_HOME:-}"
+export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}${ANDROID_HOME:+$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:}$PATH"
+
+echo "Using JAVA_HOME=${JAVA_HOME:-system}"
+echo "Using ANDROID_HOME=${ANDROID_HOME:-unset}"
+
+cd "$ROOT_DIR"
+npm run build --workspace=shared
+npm run build --workspace=web
+
+cd "$SCRIPT_DIR"
+if [ ! -d "$SCRIPT_DIR/android" ]; then
+  npx cap add android
+fi
+npx cap sync android
+
+printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$SCRIPT_DIR/android/local.properties"
+
+KEYSTORE="${TAILDECK_APK_KEYSTORE:-$SCRIPT_DIR/keystore.jks}"
+KEY_ALIAS="${TAILDECK_APK_KEY_ALIAS:-taildeck}"
+KEY_PASS="${TAILDECK_APK_KEY_PASS:-taildeck-local-sign}"
+
+if [ ! -f "$KEYSTORE" ]; then
+  keytool -genkeypair -v \
+    -keystore "$KEYSTORE" \
+    -alias "$KEY_ALIAS" \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -storepass "$KEY_PASS" -keypass "$KEY_PASS" \
+    -dname "CN=TailDeck Mobile, OU=OpenSource, O=TailDeck, C=US" >/dev/null 2>&1
+fi
+
+cd "$SCRIPT_DIR/android"
+chmod +x ./gradlew
+./gradlew assembleDebug assembleRelease
+
+mkdir -p "$SCRIPT_DIR/dist"
+cp app/build/outputs/apk/debug/app-debug.apk "$SCRIPT_DIR/dist/TailDeck-v0.2.2-debug.apk"
+
+APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+ZIPALIGN="$ANDROID_HOME/build-tools/35.0.0/zipalign"
+"$ZIPALIGN" -f -p 4 app/build/outputs/apk/release/app-release-unsigned.apk /tmp/taildeck-aligned.apk
+"$APKSIGNER" sign \
+  --ks "$KEYSTORE" \
+  --ks-key-alias "$KEY_ALIAS" \
+  --ks-pass "pass:$KEY_PASS" \
+  --key-pass "pass:$KEY_PASS" \
+  --out "$SCRIPT_DIR/dist/TailDeck-v0.2.2-release.apk" \
+  /tmp/taildeck-aligned.apk
+"$APKSIGNER" verify "$SCRIPT_DIR/dist/TailDeck-v0.2.2-release.apk"
+rm -f /tmp/taildeck-aligned.apk
+
+echo ""
+echo "Universal APKs built successfully:"
+ls -lh "$SCRIPT_DIR/dist/"

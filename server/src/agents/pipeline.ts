@@ -42,6 +42,8 @@ export class PipelineRunner {
         roleId: role?.id || s.roleId,
         hostId: role ? role.hostId : s.hostId || defaultHostId,
         engine: role ? role.engine : s.engine,
+        model: s.model || role?.model,
+        effort: s.effort || role?.effort,
         promptTemplate: s.promptTemplate || '{{goal}}',
         permissionPolicy: s.permissionPolicy || role?.permissionPolicy,
         status: 'pending',
@@ -107,6 +109,8 @@ export class PipelineRunner {
           title: `[流水线] ${record.name} · ${step.label}`.slice(0, 48),
           hostId: step.hostId,
           engine: step.engine,
+          model: step.model || null,
+          effort: step.effort || null,
           permissionPolicy: step.permissionPolicy || 'acceptEdits',
         });
         step.threadId = thread.id;
@@ -124,6 +128,8 @@ export class PipelineRunner {
             prompt: renderedPrompt,
             overrideHostId: step.hostId,
             overrideEngine: step.engine,
+            overrideModel: step.model,
+            overrideEffort: step.effort,
             overridePolicy: step.permissionPolicy,
             roleId: step.roleId,
             injectMemory,

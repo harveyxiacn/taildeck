@@ -83,7 +83,57 @@ async function main() {
   console.log(`  Database  : ${ctx.store.getPath()}`);
   console.log('');
 
+  // Optional Hub auto-registration heartbeat (for remote access via your self-hosted TailDeck Hub)
+  let hubTimer: NodeJS.Timeout | null = null;
+  const registerWithHub = async () => {
+    const current = ctx.configManager.get();
+    const hub = current.hub;
+    if (!hub || !hub.autoRegister || !hub.url || !hub.secret) return;
+    const currentTsIp = detectTailscaleIpv4();
+    if (!currentTsIp) return;
+    try {
+      const threads = ctx.store.listThreads();
+      const runningThreads = threads.filter((t) => ctx.dispatcher.isRunning(t.id)).length;
+      const pendingApprovals = ctx.dispatcher.listPendingApprovals().length;
+      const targetUrl = `${hub.url.replace(/\/+$/, '')}/hub/api/nodes/register`;
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${hub.secret}`,
+        },
+        body: JSON.stringify({
+          nodeId: hub.nodeId || current.workstationId,
+          workstationId: current.workstationId,
+          tailscaleIp: currentTsIp,
+          port,
+          accessToken: current.accessToken,
+          os: process.platform,
+          hostname: (await import('node:os')).hostname(),
+          runningThreads,
+          pendingApprovals,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) {
+        console.warn(`[Hub] register failed: HTTP ${res.status}`);
+      }
+    } catch (err) {
+      console.warn(`[Hub] register error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  if (cfg.hub?.autoRegister && cfg.hub.url && cfg.hub.secret) {
+    console.log(`  Hub       : ${cfg.hub.url} (auto-register enabled)`);
+    void registerWithHub();
+  }
+  hubTimer = setInterval(() => {
+    void registerWithHub();
+  }, 30000);
+  hubTimer.unref();
+
   const shutdown = async () => {
+    if (hubTimer) clearInterval(hubTimer);
     await ctx.close();
     process.exit(0);
   };

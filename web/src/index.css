@@ -21,10 +21,31 @@
   border-radius: 9999px;
 }
 
+html,
+body,
+#root {
+  height: 100%;
+  overscroll-behavior: none;
+}
+
 body {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Inter", system-ui, sans-serif;
+  -webkit-tap-highlight-color: transparent;
 }
 
 code, pre, .font-mono {
   font-family: "JetBrains Mono", "SF Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.h-dvh-screen {
+  height: 100vh;
+  height: 100dvh;
 }

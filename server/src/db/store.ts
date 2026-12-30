@@ -14,6 +14,7 @@ import type {
   PipelineRunStep,
   ProjectMemoryRecord,
   PromptTemplate,
+  ReasoningEffort,
   RiskLevel,
   SearchHit,
   ThreadRecord,
@@ -184,11 +185,19 @@ export class TailDeckStore {
       );
     `);
 
-    // Additive migration for pinned threads
-    try {
-      this.db.exec('ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;');
-    } catch {
-      // column already exists
+    // Additive migrations for pinned, model, and effort columns
+    for (const ddl of [
+      'ALTER TABLE threads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;',
+      'ALTER TABLE threads ADD COLUMN model TEXT;',
+      'ALTER TABLE threads ADD COLUMN effort TEXT;',
+      'ALTER TABLE agent_roles ADD COLUMN model TEXT;',
+      'ALTER TABLE agent_roles ADD COLUMN effort TEXT;',
+    ]) {
+      try {
+        this.db.exec(ddl);
+      } catch {
+        // column already exists
+      }
     }
   }
 
@@ -260,6 +269,8 @@ export class TailDeckStore {
     title: string;
     hostId: string;
     engine: AgentEngine;
+    model?: string | null;
+    effort?: ReasoningEffort | null;
     permissionPolicy?: PermissionPolicy;
   }): ThreadRecord {
     const id = `th_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -267,8 +278,8 @@ export class TailDeckStore {
     const policy = input.permissionPolicy || 'acceptEdits';
     this.db
       .prepare(
-        `INSERT INTO threads (id, project_id, project_path, worktree_slug, title, host_id, engine, remote_session_id, permission_policy, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+        `INSERT INTO threads (id, project_id, project_path, worktree_slug, title, host_id, engine, model, effort, remote_session_id, permission_policy, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
       )
       .run(
         id,
@@ -278,6 +289,8 @@ export class TailDeckStore {
         input.title,
         input.hostId,
         input.engine,
+        input.model || null,
+        input.effort || null,
         policy,
         now,
         now
@@ -292,6 +305,8 @@ export class TailDeckStore {
       title: string;
       hostId: string;
       engine: AgentEngine;
+      model: string | null;
+      effort: ReasoningEffort | null;
       remoteSessionId: string | null;
       permissionPolicy: PermissionPolicy;
       pinned: boolean;
@@ -305,13 +320,15 @@ export class TailDeckStore {
     this.db
       .prepare(
         `UPDATE threads
-         SET title = ?, host_id = ?, engine = ?, remote_session_id = ?, permission_policy = ?, pinned = ?, worktree_slug = ?, project_path = ?, updated_at = ?
+         SET title = ?, host_id = ?, engine = ?, model = ?, effort = ?, remote_session_id = ?, permission_policy = ?, pinned = ?, worktree_slug = ?, project_path = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
         patch.title ?? current.title,
         patch.hostId ?? current.hostId,
         patch.engine ?? current.engine,
+        patch.model !== undefined ? patch.model : current.model ?? null,
+        patch.effort !== undefined ? patch.effort : current.effort ?? null,
         patch.remoteSessionId !== undefined ? patch.remoteSessionId : current.remoteSessionId ?? null,
         patch.permissionPolicy ?? current.permissionPolicy,
         (patch.pinned ?? current.pinned) ? 1 : 0,
@@ -897,6 +914,8 @@ export class TailDeckStore {
       description: String(r.description),
       hostId: String(r.host_id),
       engine: r.engine as AgentEngine,
+      model: typeof r.model === 'string' && r.model ? r.model : undefined,
+      effort: typeof r.effort === 'string' && r.effort ? (r.effort as ReasoningEffort) : undefined,
       systemPrompt: String(r.system_prompt),
       permissionPolicy: (r.permission_policy as PermissionPolicy) || 'acceptEdits',
       color: (r.color as AgentRoleConfig['color']) || 'sky',
@@ -912,6 +931,8 @@ export class TailDeckStore {
     description?: string;
     hostId: string;
     engine: AgentEngine;
+    model?: string;
+    effort?: ReasoningEffort;
     systemPrompt: string;
     permissionPolicy?: PermissionPolicy;
     color?: AgentRoleConfig['color'];
@@ -925,14 +946,16 @@ export class TailDeckStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO agent_roles (id, slug, name, description, host_id, engine, system_prompt, permission_policy, color, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO agent_roles (id, slug, name, description, host_id, engine, model, effort, system_prompt, permission_policy, color, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            slug = excluded.slug,
            name = excluded.name,
            description = excluded.description,
            host_id = excluded.host_id,
            engine = excluded.engine,
+           model = excluded.model,
+           effort = excluded.effort,
            system_prompt = excluded.system_prompt,
            permission_policy = excluded.permission_policy,
            color = excluded.color,
@@ -945,6 +968,8 @@ export class TailDeckStore {
         (input.description || '').trim(),
         input.hostId,
         input.engine,
+        input.model?.trim() || null,
+        input.effort || null,
         input.systemPrompt.trim(),
         input.permissionPolicy || 'acceptEdits',
         input.color || 'sky',
@@ -967,6 +992,8 @@ export class TailDeckStore {
       title: String(r.title),
       hostId: String(r.host_id),
       engine: r.engine as AgentEngine,
+      model: typeof r.model === 'string' && r.model ? r.model : null,
+      effort: typeof r.effort === 'string' && r.effort ? (r.effort as ReasoningEffort) : null,
       remoteSessionId: typeof r.remote_session_id === 'string' ? r.remote_session_id : null,
       permissionPolicy: (r.permission_policy as PermissionPolicy) || 'acceptEdits',
       pinned: Boolean(r.pinned),

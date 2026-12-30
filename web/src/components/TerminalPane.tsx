@@ -11,6 +11,7 @@ import {
   THEME_CHANGE_EVENT,
   type TailDeckTheme,
 } from '../lib/themes';
+import { MobileKeyBar } from './MobileKeyBar';
 
 interface TerminalPaneProps {
   hosts: HostConfig[];
@@ -26,11 +27,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   sessionLabel,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const termRef = useRef<XTerm | null>(null);
+  const ctrlRef = useRef(false);
   const [hostId, setHostId] = useState(initialHostId);
   const [mode, setMode] = useState<'shell' | 'rex' | 'claude' | 'codex'>('shell');
   const [status, setStatus] = useState<'connecting' | 'connected' | 'closed' | 'error'>('connecting');
   const [statusMsg, setStatusMsg] = useState('');
   const [reconnectSeq, setReconnectSeq] = useState(0);
+  const [ctrlActive, setCtrlActive] = useState(false);
+
+  useEffect(() => {
+    ctrlRef.current = ctrlActive;
+  }, [ctrlActive]);
+
+  const sendRaw = (data: string) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'data', data }));
+    }
+  };
 
   useEffect(() => {
     setHostId(initialHostId);
@@ -45,11 +61,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     const term = new XTerm({
       cursorBlink: true,
-      fontSize: savedPref.terminalFontSize || 13,
+      fontSize: window.innerWidth < 640 ? 12 : savedPref.terminalFontSize || 13,
       fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
       theme: activeTheme.xterm,
       scrollback: 5000,
     });
+    termRef.current = term;
 
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -85,6 +102,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
 
     const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
 
     ws.onmessage = (ev) => {
       try {
@@ -120,9 +138,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     };
 
     const dataDisposable = term.onData((data) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'data', data }));
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (ctrlRef.current && data.length === 1) {
+        const upper = data.toUpperCase().charCodeAt(0);
+        if (upper >= 64 && upper <= 95) {
+          ws.send(JSON.stringify({ type: 'data', data: String.fromCharCode(upper - 64) }));
+          setCtrlActive(false);
+          return;
+        }
       }
+      ws.send(JSON.stringify({ type: 'data', data }));
     });
 
     const resizeObserver = new ResizeObserver(() => {
@@ -142,7 +167,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       resizeObserver.disconnect();
       dataDisposable.dispose();
       ws.close();
+      wsRef.current = null;
       term.dispose();
+      termRef.current = null;
     };
   }, [hostId, mode, remoteCwd, sessionLabel, reconnectSeq]);
 
@@ -199,6 +226,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
       </div>
       <div ref={containerRef} className="min-h-0 flex-1 p-2" />
+      <div className="lg:hidden">
+        <MobileKeyBar
+          ctrlActive={ctrlActive}
+          onToggleCtrl={() => setCtrlActive((v) => !v)}
+          onSendKey={sendRaw}
+          onFocusTerminal={() => termRef.current?.focus()}
+        />
+      </div>
     </div>
   );
 };

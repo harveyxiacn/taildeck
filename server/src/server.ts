@@ -15,6 +15,7 @@ import type {
   PermissionPolicy,
   PipelineStepSpec,
   ProjectMemoryRecord,
+  ReasoningEffort,
   SyncBackendMode,
   TailDeckConfig,
   WsServerEvent,
@@ -273,6 +274,10 @@ export async function createTailDeckServer(options: {
       remoteDevRoot: (body.remoteDevRoot || '~/dev-tmp').trim(),
       remoteStateRoot: body.remoteStateRoot?.trim() || undefined,
       defaultEngine: body.defaultEngine === 'codex' ? 'codex' : 'claude',
+      claudeModel: body.claudeModel?.trim() || undefined,
+      claudeEffort: body.claudeEffort || undefined,
+      codexModel: body.codexModel?.trim() || undefined,
+      codexEffort: body.codexEffort || undefined,
       rexEnabled: body.rexEnabled !== false,
       notes: body.notes?.trim() || '',
       opsCommands: Array.isArray(body.opsCommands) ? body.opsCommands : [],
@@ -687,6 +692,8 @@ export async function createTailDeckServer(options: {
       title?: string;
       hostId?: string;
       engine?: AgentEngine;
+      model?: string;
+      effort?: ReasoningEffort;
       permissionPolicy?: PermissionPolicy;
     };
     const { project, cwd } = await resolveProjectCwd(body.projectId, body.worktreePath);
@@ -701,6 +708,8 @@ export async function createTailDeckServer(options: {
       title: body.title?.trim() || '新会话',
       hostId: host.id,
       engine: body.engine || host.defaultEngine,
+      model: body.model?.trim() || null,
+      effort: body.effort || null,
       permissionPolicy: body.permissionPolicy || (host.role === 'prod' ? 'host-approve' : 'acceptEdits'),
     });
     broadcast({ type: 'thread_updated', thread });
@@ -713,6 +722,8 @@ export async function createTailDeckServer(options: {
       title: string;
       hostId: string;
       engine: AgentEngine;
+      model: string | null;
+      effort: ReasoningEffort | null;
       permissionPolicy: PermissionPolicy;
       pinned: boolean;
       remoteSessionId: string | null;
@@ -769,6 +780,8 @@ export async function createTailDeckServer(options: {
       prompt: string;
       hostId?: string;
       engine?: AgentEngine;
+      model?: string;
+      effort?: ReasoningEffort;
       permissionPolicy?: PermissionPolicy;
       roleId?: string;
       withGit?: boolean;
@@ -782,6 +795,8 @@ export async function createTailDeckServer(options: {
       prompt: body.prompt,
       overrideHostId: body.hostId,
       overrideEngine: body.engine,
+      overrideModel: body.model,
+      overrideEffort: body.effort,
       overridePolicy: body.permissionPolicy,
       roleId: body.roleId,
       withGit: body.withGit,
@@ -881,6 +896,8 @@ export async function createTailDeckServer(options: {
       description: body.description,
       hostId: body.engine === 'local-claude' ? 'local' : body.hostId || configManager.get().hosts[0]?.id || 'local',
       engine: body.engine,
+      model: body.model?.trim() || undefined,
+      effort: body.effort || undefined,
       systemPrompt: body.systemPrompt,
       permissionPolicy: body.permissionPolicy || 'acceptEdits',
       color: body.color || 'sky',
@@ -1184,8 +1201,22 @@ export async function createTailDeckServer(options: {
       tailscaleUrl: tsIp ? `http://${tsIp}:${cfg.port}/?token=${cfg.accessToken}` : null,
     };
     ws.send(JSON.stringify(hello));
-    ws.on('close', () => wsClients.delete(ws));
-    ws.on('error', () => wsClients.delete(ws));
+    const pingTimer = setInterval(() => {
+      try {
+        if (ws.readyState === ws.OPEN && typeof (ws as unknown as { ping?: () => void }).ping === 'function') {
+          (ws as unknown as { ping: () => void }).ping();
+        }
+      } catch {
+        // ignore
+      }
+    }, 25000);
+    pingTimer.unref();
+    const onClose = () => {
+      clearInterval(pingTimer);
+      wsClients.delete(ws);
+    };
+    ws.on('close', onClose);
+    ws.on('error', onClose);
   });
 
   // Interactive pure-JS ssh2 PTY WebSocket bridge
