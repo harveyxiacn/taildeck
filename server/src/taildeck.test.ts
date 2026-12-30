@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,9 +9,11 @@ import {
   buildRemoteGitNativePath,
   parseAgentMention,
   sanitizeSlug,
+  type HostConfig,
 } from '@taildeck/shared';
 import { AGENT_HARNESS_CATALOG, AgentHarnessManager, extractSemver, isNewerSemver } from './agents/catalog.js';
 import {
+  AgentDispatcher,
   buildClaudeRemoteCommand,
   buildCodexRemoteCommand,
   buildRemoteWalBootstrap,
@@ -22,7 +25,8 @@ import { TailDeckStore } from './db/store.js';
 import { GitEngine, parseUnifiedDiff } from './git/gitEngine.js';
 import { extractListeningPorts } from './hosts/portForward.js';
 import { ConfigManager } from './platform/config.js';
-import { execBin } from './platform/env.js';
+import { execBin, shQuote, streamFileToProcess } from './platform/env.js';
+import { buildSshArgs, execSshControl } from './platform/ssh.js';
 import { resolveSshConfig } from './platform/sshConfig.js';
 import { createTailDeckServer } from './server.js';
 import { GitNativeSyncManager } from './sync/gitNative.js';
@@ -931,5 +935,641 @@ Status: Watching for changes
     const idxSess = codexResume.indexOf('sess_abc');
     const idxPrompt = codexResume.indexOf('follow up');
     assert.ok(idxFlags > 0 && idxSess > idxFlags && idxPrompt > idxSess, `expected flags before session before prompt: ${codexResume}`);
+  });
+});
+
+// --- v0.3 SSH multiplexing, streaming uploads & raw binary image API ---
+
+function makeShortTmp(prefix: string): string {
+  // Keep HOME short so ControlPath stays under OpenSSH's 100-byte socket limit.
+  const base = process.platform === 'win32' ? os.tmpdir() : '/tmp';
+  return fs.mkdtempSync(path.join(base, prefix));
+}
+
+async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
+  const prev: Record<string, string | undefined> = {};
+  for (const key of Object.keys(vars)) {
+    prev[key] = process.env[key];
+    if (vars[key] === undefined) delete process.env[key];
+    else process.env[key] = vars[key];
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const key of Object.keys(vars)) {
+      if (prev[key] === undefined) delete process.env[key];
+      else process.env[key] = prev[key];
+    }
+  }
+}
+
+const MOCK_SSH_SCRIPT = `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+
+const rawArgs = process.argv.slice(2);
+let controlMaster;
+let controlPath;
+let compression;
+const rest = [];
+for (let i = 0; i < rawArgs.length; i++) {
+  const a = rawArgs[i];
+  if (a === "-o") {
+    const v = rawArgs[++i] || "";
+    if (v.startsWith("ControlMaster=")) controlMaster = v.slice("ControlMaster=".length);
+    else if (v.startsWith("ControlPath=")) controlPath = v.slice("ControlPath=".length);
+    else if (v.startsWith("Compression=")) compression = v.slice("Compression=".length);
+  } else if (a === "-O") {
+    i++;
+  } else if (a.startsWith("-")) {
+    // other option flag
+  } else {
+    rest.push(a);
+  }
+}
+const host = rest[0] || "";
+const cmd = rest[1] || "";
+let mode = "control";
+if (controlMaster === "no") mode = compression === "no" ? "bulk" : "stream";
+else if (controlMaster === "auto") mode = "control";
+else mode = "legacy";
+
+const logPath = process.env.MOCK_SSH_LOG;
+const log = (phase, extra) => {
+  if (!logPath) return;
+  fs.appendFileSync(
+    logPath,
+    JSON.stringify({ phase, mode, host, cmd, args: rawArgs, ts: Date.now(), ...(extra || {}) }) + "\\n"
+  );
+};
+
+log("start");
+if (mode === "control" && process.env.MOCK_SSH_FAIL_FIRST_CONTROL_FILE) {
+  const flag = process.env.MOCK_SSH_FAIL_FIRST_CONTROL_FILE;
+  if (!fs.existsSync(flag)) {
+    fs.writeFileSync(flag, "1");
+    log("end", { exitCode: 255 });
+    process.exit(255);
+  }
+}
+if (process.env.MOCK_SSH_FAIL_BULK === "1" && mode === "bulk") {
+  log("end", { exitCode: 1 });
+  process.exit(1);
+}
+
+(async () => {
+  const delayMs = mode === "bulk" ? process.env.MOCK_SSH_DELAY_BULK_MS : undefined;
+  if (delayMs) await new Promise((r) => setTimeout(r, Number(delayMs)));
+  if (!cmd) {
+    log("end", { exitCode: 0 });
+    process.exit(0);
+  }
+  const runCmd =
+    process.env.MOCK_SSH_FAIL_AFTER_WRITE === "1" && mode === "bulk"
+      ? cmd.replace("mv -f ", "false ")
+      : cmd;
+  const child = spawn("/bin/sh", ["-c", runCmd], { stdio: ["inherit", "inherit", "inherit"] });
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.on(sig, () => {
+      try {
+        child.kill(sig);
+      } catch {
+        // ignore
+      }
+      process.exit(128);
+    });
+  }
+  child.on("error", () => {
+    log("end", { exitCode: 127 });
+    process.exit(127);
+  });
+  child.on("close", (code) => {
+    const exitCode = code === null ? 1 : code;
+    log("end", { exitCode });
+    process.exit(exitCode);
+  });
+})();
+`;
+
+function createMockSsh(dir: string): string {
+  const file = path.join(dir, 'mock-ssh.cjs');
+  const script = MOCK_SSH_SCRIPT.replace(/^#!.*/, `#!${process.execPath}`);
+  fs.writeFileSync(file, script, { mode: 0o755 });
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+interface MockSshLogRecord {
+  phase: string;
+  mode: string;
+  host: string;
+  cmd: string;
+  args: string[];
+  ts: number;
+  exitCode?: number;
+}
+
+function readMockSshLog(logPath: string): MockSshLogRecord[] {
+  if (!fs.existsSync(logPath)) return [];
+  return fs
+    .readFileSync(logPath, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as MockSshLogRecord);
+}
+
+function remoteImageNameFor(imgPath: string): string {
+  const data = fs.readFileSync(imgPath);
+  const hash12 = crypto.createHash('sha256').update(data).digest('hex').slice(0, 12);
+  const rawExt = path.extname(imgPath).toLowerCase();
+  const ext = /^\.[a-z0-9]+$/.test(rawExt) ? rawExt : '.png';
+  const rawStem = path.basename(imgPath, path.extname(imgPath));
+  const slug =
+    rawStem
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'image';
+  return `${hash12}-${slug}${ext}`;
+}
+
+type TransferImagesFn = (
+  host: HostConfig,
+  remoteDir: string,
+  localImages: string[],
+  options?: { signal?: AbortSignal }
+) => Promise<string[]>;
+
+function makeTransferHarness(): {
+  host: HostConfig;
+  transfer: TransferImagesFn;
+} {
+  const dispatcher = new AgentDispatcher({} as never, {} as never, {} as never, {} as never, {} as never, () => undefined);
+  const transfer = (
+    dispatcher as unknown as { transferImagesToRemote: TransferImagesFn }
+  ).transferImagesToRemote.bind(dispatcher);
+  const host = {
+    id: 'mock-host',
+    label: 'Mock Host',
+    alias: 'mock',
+    sshHost: 'mock-host',
+    user: 'tester',
+    role: 'dev',
+    remoteDevRoot: '~/dev-tmp',
+  } as unknown as HostConfig;
+  return { host, transfer };
+}
+
+describe('v0.3 platform ssh args and control multiplexing', () => {
+  it('builds control, bulk, and stream SSH args with ControlPath safeguards', async () => {
+    const tmp = makeShortTmp('td-ssh-');
+    try {
+      await withEnv({ HOME: tmp, TAILDECK_DISABLE_SSH_MUX: undefined }, () => {
+        const control = buildSshArgs('dev-vps', 'echo ok', { mode: 'control', connectTimeoutSec: 9 });
+        assert.ok(control.includes('BatchMode=yes'));
+        assert.ok(control.includes('ConnectTimeout=9'));
+        assert.ok(control.includes('ControlMaster=auto'));
+        assert.ok(control.includes('ControlPersist=10m'));
+        assert.ok(control.includes('ServerAliveInterval=30'));
+        const controlPathArg = control.find((a) => a.startsWith('ControlPath='));
+        assert.ok(controlPathArg, 'expected ControlPath in control mode');
+        const expectedDir =
+          process.platform === 'darwin'
+            ? path.join(tmp, 'Library', 'Caches', 'TailDeck', 'ssh')
+            : path.join(tmp, '.cache', 'taildeck', 'ssh');
+        assert.equal(controlPathArg, `ControlPath=${path.join(expectedDir, '%C')}`);
+        assert.equal(fs.statSync(expectedDir).mode & 0o777, 0o700);
+        assert.equal(control[control.length - 2], 'dev-vps');
+        assert.equal(control[control.length - 1], 'echo ok');
+      });
+
+      await withEnv({ HOME: tmp, TAILDECK_DISABLE_SSH_MUX: '1' }, () => {
+        const disabled = buildSshArgs('dev-vps', 'echo ok', { mode: 'control' });
+        assert.ok(!disabled.some((a) => a.startsWith('ControlMaster=')));
+        assert.ok(!disabled.some((a) => a.startsWith('ControlPath=')));
+      });
+
+      const longHome = path.join(tmp, 'x'.repeat(90));
+      await withEnv({ HOME: longHome, TAILDECK_DISABLE_SSH_MUX: undefined }, () => {
+        const tooLong = buildSshArgs('dev-vps', 'echo ok', { mode: 'control' });
+        assert.ok(!tooLong.some((a) => a.startsWith('ControlMaster=')));
+        assert.ok(!tooLong.some((a) => a.startsWith('ControlPath=')));
+        assert.ok(!fs.existsSync(path.join(longHome, 'Library', 'Caches', 'TailDeck', 'ssh')));
+      });
+
+      const bulk = buildSshArgs('dev-vps', 'cat', { mode: 'bulk' });
+      assert.ok(bulk.includes('ControlMaster=no'));
+      assert.ok(bulk.includes('ControlPath=none'));
+      assert.ok(bulk.includes('Compression=no'));
+      assert.ok(!bulk.includes('ControlMaster=auto'));
+
+      const stream = buildSshArgs('dev-vps', 'claude', { mode: 'stream' });
+      assert.ok(stream.includes('ControlMaster=no'));
+      assert.ok(stream.includes('ControlPath=none'));
+      assert.ok(!stream.includes('Compression=no'));
+      assert.ok(!stream.includes('ServerAliveInterval=30'));
+
+      const extra = buildSshArgs('dev-vps', 'cmd', { mode: 'stream', extraArgs: ['-p', '2222'] });
+      assert.deepEqual(extra.slice(-4), ['-p', '2222', 'dev-vps', 'cmd']);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('retries control SSH over a fresh stream connection after exit 255 and clears the control socket', async () => {
+    const tmp = makeShortTmp('td-ssh-retry-');
+    try {
+      const mock = createMockSsh(tmp);
+      const logPath = path.join(tmp, 'ssh.log');
+      const flag = path.join(tmp, 'failed-once');
+      await withEnv(
+        {
+          HOME: tmp,
+          MOCK_SSH_LOG: logPath,
+          MOCK_SSH_FAIL_FIRST_CONTROL_FILE: flag,
+          TAILDECK_DISABLE_SSH_MUX: undefined,
+        },
+        async () => {
+          const res = await execSshControl(mock, 'mock-host', 'printf hello', { timeoutMs: 10000 });
+          assert.equal(res.code, 0);
+          assert.equal(res.stdout, 'hello');
+        }
+      );
+      const starts = readMockSshLog(logPath).filter((r) => r.phase === 'start');
+      assert.equal(starts.length, 3);
+      assert.equal(starts[0].mode, 'control');
+      assert.ok(starts[1].args.includes('-O') && starts[1].args.includes('exit'));
+      assert.equal(starts[2].mode, 'stream');
+      assert.equal(starts[2].cmd, 'printf hello');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v0.3 streamFileToProcess', () => {
+  it('streams binary Buffer and file inputs with backpressure and bounds stderr tail', async () => {
+    const tmp = makeShortTmp('td-stream-');
+    try {
+      const out1 = path.join(tmp, 'out-buffer.bin');
+      const input = crypto.randomBytes(96 * 1024);
+      const res1 = await streamFileToProcess(
+        '/bin/sh',
+        ['-c', `cat > ${shQuote(out1)}`],
+        { input, timeoutMs: 5000 }
+      );
+      assert.equal(res1.code, 0);
+      assert.equal(res1.bytesWritten, input.length);
+      assert.deepEqual(fs.readFileSync(out1), input);
+
+      const src = path.join(tmp, 'src.bin');
+      const out2 = path.join(tmp, 'out-file.bin');
+      const fileBytes = crypto.randomBytes(128 * 1024);
+      fs.writeFileSync(src, fileBytes);
+      const res2 = await streamFileToProcess(
+        '/bin/sh',
+        ['-c', `cat > ${shQuote(out2)}`],
+        { filePath: src, timeoutMs: 5000 }
+      );
+      assert.equal(res2.code, 0);
+      assert.equal(res2.bytesWritten, fileBytes.length);
+      assert.deepEqual(fs.readFileSync(out2), fileBytes);
+
+      const errRes = await streamFileToProcess(
+        '/bin/sh',
+        ['-c', 'printf 0123456789 >&2; printf TAIL >&2; exit 3'],
+        { maxStderrBytes: 8, timeoutMs: 5000 }
+      );
+      assert.equal(errRes.code, 3);
+      assert.equal(errRes.stderr, '6789TAIL');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces idle-progress and total timeouts', async () => {
+    const idleStart = Date.now();
+    const idle = await streamFileToProcess('/bin/sleep', ['5'], { idleTimeoutMs: 150, timeoutMs: 5000 });
+    assert.equal(idle.code, 124);
+    assert.equal(idle.idleTimedOut, true);
+    assert.ok(Date.now() - idleStart < 3000, 'idle timeout should fire quickly');
+
+    const total = await streamFileToProcess('/bin/sleep', ['5'], { timeoutMs: 150 });
+    assert.equal(total.code, 124);
+    assert.equal(total.timedOut, true);
+    assert.equal(total.idleTimedOut, false);
+  });
+});
+
+describe('v0.3 raw binary image upload API', () => {
+  it('accepts PNG/WebP raw uploads with magic validation and keeps legacy base64 endpoint', async () => {
+    const tmp = makeShortTmp('td-img-api-');
+    const dataDir = path.join(tmp, 'data');
+    try {
+      await withEnv({ TAILDECK_DATA_DIR: dataDir }, async () => {
+        const configPath = path.join(tmp, 'config.json');
+        const dbPath = path.join(tmp, 'taildeck.sqlite');
+        const token = new ConfigManager(configPath).get().accessToken;
+        const ctx = await createTailDeckServer({
+          configPath,
+          dbPath,
+          webDistDir: path.join(tmp, 'empty-web'),
+        });
+        try {
+          const auth = { Authorization: `Bearer ${token}` };
+          const tinyPng = Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==',
+            'base64'
+          );
+          const pngRes = await ctx.app.inject({
+            method: 'POST',
+            url: '/api/projects/proj-1/images?filename=My%20Screenshot%20(1).png',
+            headers: { ...auth, 'Content-Type': 'image/png' },
+            payload: tinyPng,
+          });
+          assert.equal(pngRes.statusCode, 200);
+          const pngBody = pngRes.json() as {
+            path: string;
+            fileName: string;
+            size: number;
+            mimeType: string;
+            sha256: string;
+          };
+          assert.equal(pngBody.size, tinyPng.length);
+          assert.equal(pngBody.mimeType, 'image/png');
+          assert.equal(pngBody.sha256, crypto.createHash('sha256').update(tinyPng).digest('hex'));
+          assert.match(pngBody.fileName, /-my-screenshot-1\.png$/);
+          assert.deepEqual(fs.readFileSync(pngBody.path), tinyPng);
+          assert.ok(!fs.existsSync(`${pngBody.path}.part`));
+
+          const webp = Buffer.concat([
+            Buffer.from('RIFF'),
+            Buffer.from([0x10, 0x00, 0x00, 0x00]),
+            Buffer.from('WEBP'),
+            Buffer.from('VP8 '),
+            Buffer.alloc(8),
+          ]);
+          const webpRes = await ctx.app.inject({
+            method: 'POST',
+            url: '/api/projects/proj-1/images?filename=clip.dat',
+            headers: { ...auth, 'Content-Type': 'application/octet-stream' },
+            payload: webp,
+          });
+          assert.equal(webpRes.statusCode, 200);
+          const webpBody = webpRes.json() as { path: string; fileName: string; mimeType: string };
+          assert.equal(webpBody.mimeType, 'image/webp');
+          assert.match(webpBody.fileName, /\.webp$/);
+          assert.deepEqual(fs.readFileSync(webpBody.path), webp);
+
+          const badRes = await ctx.app.inject({
+            method: 'POST',
+            url: '/api/projects/proj-1/images?filename=bad.png',
+            headers: { ...auth, 'Content-Type': 'image/png' },
+            payload: Buffer.from('definitely not an image'),
+          });
+          assert.equal(badRes.statusCode, 400);
+
+          const legacyRes = await ctx.app.inject({
+            method: 'POST',
+            url: '/api/projects/proj-1/upload-image',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            payload: JSON.stringify({
+              filename: 'old.png',
+              mimeType: 'image/png',
+              base64: tinyPng.toString('base64'),
+            }),
+          });
+          assert.equal(legacyRes.statusCode, 200);
+          const legacyPath = (legacyRes.json() as { path: string }).path;
+          assert.ok(fs.existsSync(legacyPath));
+
+          const uploadsDir = path.join(dataDir, 'uploads');
+          const leftovers = fs.readdirSync(uploadsDir).filter((f) => f.endsWith('.part'));
+          assert.deepEqual(leftovers, []);
+        } finally {
+          await ctx.close();
+        }
+      });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v0.3 dispatcher remote image transfer', () => {
+  it('streams raw bytes over bulk SSH, dedups by content hash, and quotes special filenames', async () => {
+    const tmp = makeShortTmp('td-img-xfer-');
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const mock = createMockSsh(tmp);
+    const logPath = path.join(tmp, 'ssh.log');
+    const localDir = path.join(tmp, 'local');
+    const remoteDir = path.join(tmp, 'remote', 'proj');
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.mkdirSync(remoteDir, { recursive: true });
+    try {
+      const aBytes = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        crypto.randomBytes(4096),
+      ]);
+      const bBytes = crypto.randomBytes(2048);
+      const aPath = path.join(localDir, "Shot $HOME; 'quoted' (1).png");
+      const bPath = path.join(localDir, 'photo two.webp');
+      fs.writeFileSync(aPath, aBytes);
+      fs.writeFileSync(bPath, bBytes);
+      const { host, transfer } = makeTransferHarness();
+
+      await withEnv(
+        {
+          HOME: home,
+          TAILDECK_SSH_BIN: mock,
+          MOCK_SSH_LOG: logPath,
+          TAILDECK_LEGACY_IMAGE_UPLOAD: undefined,
+        },
+        async () => {
+          const first = await transfer(host, remoteDir, [aPath, bPath]);
+          const imagesDir = path.join(remoteDir, '.taildeck-images');
+          const expectedA = path.join(imagesDir, remoteImageNameFor(aPath));
+          const expectedB = path.join(imagesDir, remoteImageNameFor(bPath));
+          assert.deepEqual(first, [expectedA, expectedB]);
+          assert.deepEqual(fs.readFileSync(expectedA), aBytes);
+          assert.deepEqual(fs.readFileSync(expectedB), bBytes);
+          assert.match(path.basename(expectedA), /^[0-9a-f]{12}-shot-home-quoted-1\.png$/);
+          assert.ok(!fs.existsSync(path.join(remoteDir, 'hacked')));
+          assert.ok(!fs.existsSync(path.join(tmp, 'hacked')));
+
+          const starts1 = readMockSshLog(logPath).filter((r) => r.phase === 'start');
+          const controlChecks = starts1.filter((r) => r.mode === 'control');
+          assert.equal(controlChecks.length, 1);
+          assert.ok(controlChecks[0].cmd.includes('mkdir -p'));
+          assert.ok(controlChecks[0].cmd.includes('EXISTS'));
+          const bulkUploads = starts1.filter((r) => r.mode === 'bulk');
+          assert.equal(bulkUploads.length, 2);
+          for (const record of bulkUploads) {
+            assert.ok(!record.cmd.includes('base64'), `unexpected base64 upload: ${record.cmd}`);
+            assert.ok(record.cmd.includes('cat >'));
+            assert.ok(record.cmd.includes('mv -f'));
+            assert.ok(record.args.includes('ControlMaster=no'));
+            assert.ok(record.args.includes('ControlPath=none'));
+            assert.ok(record.args.includes('Compression=no'));
+          }
+          assert.deepEqual(fs.readdirSync(imagesDir).filter((f) => f.endsWith('.part')), []);
+
+          // Second call: content hash dedup skips both uploads.
+          fs.writeFileSync(logPath, '');
+          const second = await transfer(host, remoteDir, [aPath, bPath]);
+          assert.deepEqual(second, first);
+          const starts2 = readMockSshLog(logPath).filter((r) => r.phase === 'start');
+          assert.equal(starts2.filter((r) => r.mode === 'control').length, 1);
+          assert.equal(starts2.filter((r) => r.mode === 'bulk').length, 0);
+        }
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('cleans up partial temp files and never returns failed paths', async () => {
+    const tmp = makeShortTmp('td-img-fail-');
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const mock = createMockSsh(tmp);
+    const logPath = path.join(tmp, 'ssh.log');
+    const localDir = path.join(tmp, 'local');
+    const remoteDir = path.join(tmp, 'remote', 'proj');
+    const imagesDir = path.join(remoteDir, '.taildeck-images');
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.mkdirSync(imagesDir, { recursive: true });
+    try {
+      const imgPath = path.join(localDir, 'broken.png');
+      fs.writeFileSync(imgPath, crypto.randomBytes(1024));
+      const expectedRemote = path.join(imagesDir, remoteImageNameFor(imgPath));
+      const { host, transfer } = makeTransferHarness();
+
+      // Simulate a failure after `cat` wrote the temp file but before atomic rename.
+      await withEnv(
+        {
+          HOME: home,
+          TAILDECK_SSH_BIN: mock,
+          MOCK_SSH_LOG: logPath,
+          MOCK_SSH_FAIL_AFTER_WRITE: '1',
+          TAILDECK_LEGACY_IMAGE_UPLOAD: undefined,
+        },
+        async () => {
+          const result = await transfer(host, remoteDir, [imgPath]);
+          assert.deepEqual(result, []);
+        }
+      );
+      assert.deepEqual(fs.readdirSync(imagesDir).filter((f) => f.endsWith('.part')), []);
+      assert.ok(!fs.existsSync(expectedRemote));
+
+      const img2 = path.join(localDir, 'ssh-fail.png');
+      fs.writeFileSync(img2, crypto.randomBytes(512));
+      await withEnv(
+        {
+          HOME: home,
+          TAILDECK_SSH_BIN: mock,
+          MOCK_SSH_LOG: logPath,
+          MOCK_SSH_FAIL_BULK: '1',
+          TAILDECK_LEGACY_IMAGE_UPLOAD: undefined,
+        },
+        async () => {
+          const result = await transfer(host, remoteDir, [img2]);
+          assert.deepEqual(result, []);
+        }
+      );
+      assert.deepEqual(fs.readdirSync(imagesDir).filter((f) => f.endsWith('.part')), []);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('limits per-host bulk upload concurrency to 3', async () => {
+    const tmp = makeShortTmp('td-img-conc-');
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const mock = createMockSsh(tmp);
+    const logPath = path.join(tmp, 'ssh.log');
+    const localDir = path.join(tmp, 'local');
+    const remoteDir = path.join(tmp, 'remote', 'proj');
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.mkdirSync(remoteDir, { recursive: true });
+    try {
+      const images = Array.from({ length: 6 }, (_, i) => {
+        const p = path.join(localDir, `img-${i}.png`);
+        fs.writeFileSync(p, crypto.randomBytes(512 + i));
+        return p;
+      });
+      const { host, transfer } = makeTransferHarness();
+      await withEnv(
+        {
+          HOME: home,
+          TAILDECK_SSH_BIN: mock,
+          MOCK_SSH_LOG: logPath,
+          MOCK_SSH_DELAY_BULK_MS: '250',
+          TAILDECK_LEGACY_IMAGE_UPLOAD: undefined,
+        },
+        async () => {
+          const result = await transfer(host, remoteDir, images);
+          assert.equal(result.length, 6);
+        }
+      );
+      const events = readMockSshLog(logPath).filter(
+        (r) => r.mode === 'bulk' && (r.phase === 'start' || r.phase === 'end')
+      );
+      let active = 0;
+      let maxActive = 0;
+      for (const event of events) {
+        if (event.phase === 'start') {
+          active++;
+          maxActive = Math.max(maxActive, active);
+        } else {
+          active--;
+        }
+      }
+      assert.ok(maxActive <= 3, `max concurrent bulk uploads was ${maxActive}`);
+      assert.ok(maxActive >= 2, `expected parallel uploads, got ${maxActive}`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('supports TAILDECK_LEGACY_IMAGE_UPLOAD=1 base64 fallback', async () => {
+    const tmp = makeShortTmp('td-img-legacy-');
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const mock = createMockSsh(tmp);
+    const logPath = path.join(tmp, 'ssh.log');
+    const localDir = path.join(tmp, 'local');
+    const remoteDir = path.join(tmp, 'remote', 'proj');
+    fs.mkdirSync(localDir, { recursive: true });
+    fs.mkdirSync(remoteDir, { recursive: true });
+    try {
+      const bytes = crypto.randomBytes(1024);
+      const imgPath = path.join(localDir, 'legacy.png');
+      fs.writeFileSync(imgPath, bytes);
+      const { host, transfer } = makeTransferHarness();
+      await withEnv(
+        {
+          HOME: home,
+          TAILDECK_SSH_BIN: mock,
+          MOCK_SSH_LOG: logPath,
+          TAILDECK_LEGACY_IMAGE_UPLOAD: '1',
+        },
+        async () => {
+          const result = await transfer(host, remoteDir, [imgPath]);
+          assert.equal(result.length, 1);
+          assert.match(path.basename(result[0]), /^\d+-legacy\.png$/);
+          assert.deepEqual(fs.readFileSync(result[0]), bytes);
+        }
+      );
+      const starts = readMockSshLog(logPath).filter((r) => r.phase === 'start');
+      assert.equal(starts.length, 1);
+      assert.equal(starts[0].mode, 'legacy');
+      assert.ok(starts[0].cmd.includes('base64 -d >'));
+      assert.ok(starts[0].cmd.includes('mkdir -p'));
+      assert.ok(!starts[0].args.includes('ControlMaster=no'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

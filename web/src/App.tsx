@@ -71,6 +71,7 @@ import type { CommandAction } from './components/CommandPalette';
 import { GitPanel } from './components/GitPanel';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { formatFriendlyError } from './lib/errorHints';
+import { encodeImageForUpload } from './lib/encodeImage';
 import {
   applyThemeToDocument,
   getThemeById,
@@ -142,6 +143,12 @@ function upsertThread(list: ThreadRecord[], thread: ThreadRecord): ThreadRecord[
     if (pinDiff !== 0) return pinDiff;
     return b.updatedAt.localeCompare(a.updatedAt);
   });
+}
+
+function formatImageSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
 // Memoized message card so live streaming tokens never re-render historical messages
@@ -364,6 +371,7 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
   const [prompt, setPrompt] = useState('');
   const [attachments, setAttachments] = useState<string[]>([]);
   const [attachedImages, setAttachedImages] = useState<Array<{ path: string; fileName: string; previewUrl: string }>>([]);
+  const [keepOriginalImage, setKeepOriginalImage] = useState(false);
   const [selectedHostId, setSelectedHostId] = useState('');
   const [selectedEngine, setSelectedEngine] = useState<AgentEngine>('claude');
   const [selectedModel, setSelectedModel] = useState('');
@@ -399,6 +407,41 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
   const selectedThreadRef = useRef<string | null>(null);
   selectedThreadRef.current = selectedThreadId;
   const nearBottomRef = useRef(true);
+  const attachedImagesRef = useRef(attachedImages);
+  attachedImagesRef.current = attachedImages;
+  const skipNextThreadImageClearRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      for (const img of attachedImagesRef.current) {
+        URL.revokeObjectURL(img.previewUrl);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setAttachedImages((prev) => {
+      if (prev.length === 0) return prev;
+      for (const img of prev) {
+        URL.revokeObjectURL(img.previewUrl);
+      }
+      return [];
+    });
+  }, [selectedProjectId]);
+
+  useEffect(() => {
+    if (skipNextThreadImageClearRef.current) {
+      skipNextThreadImageClearRef.current = false;
+      return;
+    }
+    setAttachedImages((prev) => {
+      if (prev.length === 0) return prev;
+      for (const img of prev) {
+        URL.revokeObjectURL(img.previewUrl);
+      }
+      return [];
+    });
+  }, [selectedThreadId]);
 
   const toast = useCallback((message: string, level: 'info' | 'success' | 'error' = 'info') => {
     const parsed = level === 'error' ? formatFriendlyError(message) : { message };
@@ -888,25 +931,23 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
       const list = Array.from(files).filter((f) => f.type.startsWith('image/'));
       for (const file of list.slice(0, 4)) {
         try {
-          const dataUrl = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result || ''));
-            reader.onerror = () => reject(new Error('读取图片失败'));
-            reader.readAsDataURL(file);
-          });
-          const uploaded = await api.uploadImage(selectedProject.id, {
-            filename: file.name || 'screenshot.png',
-            mimeType: file.type || 'image/png',
-            base64: dataUrl,
-          });
-          setAttachedImages((prev) => [...prev, { path: uploaded.path, fileName: uploaded.fileName, previewUrl: dataUrl }]);
-          toast(`已附加截图 ${uploaded.fileName}`, 'success');
+          const encoded = await encodeImageForUpload(file, { keepOriginal: keepOriginalImage });
+          const uploaded = await api.uploadImageBlob(selectedProject.id, encoded.blob, encoded.fileName);
+          const previewUrl = URL.createObjectURL(encoded.blob);
+          setAttachedImages((prev) => [
+            ...prev,
+            { path: uploaded.path, fileName: encoded.fileName, previewUrl },
+          ]);
+          const sizeText = encoded.compressed
+            ? `${formatImageSize(encoded.originalSize)} → ${formatImageSize(encoded.finalSize)}`
+            : formatImageSize(encoded.finalSize);
+          toast(`已附加截图 ${encoded.fileName} (${sizeText})`, 'success');
         } catch (err) {
           toast(err instanceof Error ? err.message : '上传截图失败', 'error');
         }
       }
     },
-    [selectedProject, toast]
+    [selectedProject, keepOriginalImage, toast]
   );
 
   const handleSend = async () => {
@@ -928,6 +969,7 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
         permissionPolicy,
       });
       setThreads((prev) => upsertThread(prev, created.thread));
+      skipNextThreadImageClearRef.current = true;
       setSelectedThreadId(created.thread.id);
       targetThreadId = created.thread.id;
     }
@@ -956,6 +998,9 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
         attachments: curAttachments,
         imagePaths: curImages.map((img) => img.path),
       });
+      for (const img of curImages) {
+        URL.revokeObjectURL(img.previewUrl);
+      }
     } catch (err) {
       setPrompt(text);
       setAttachments(curAttachments);
@@ -2354,7 +2399,10 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
                         <img src={img.previewUrl} alt={img.fileName} className="h-5 w-5 rounded object-cover" />
                         <span className="max-w-[120px] truncate font-mono">{img.fileName}</span>
                         <button
-                          onClick={() => setAttachedImages((prev) => prev.filter((x) => x.path !== img.path))}
+                          onClick={() => {
+                            URL.revokeObjectURL(img.previewUrl);
+                            setAttachedImages((prev) => prev.filter((x) => x.path !== img.path));
+                          }}
                           className="text-indigo-300 hover:text-white"
                         >
                           <X className="h-3 w-3" />
@@ -2381,11 +2429,23 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
                     type="button"
                     disabled={!selectedProject}
                     onClick={() => imageInputRef.current?.click()}
-                    title="上传或直接 ⌘V 粘贴截图（自动传至远端 VPS 供 Claude/Codex 分析）"
+                    title="上传或直接 ⌘V 粘贴截图（自动压缩并传至远端 VPS 供 Claude/Codex 分析）"
                     className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-700/90 bg-slate-900 text-slate-300 hover:border-sky-500 hover:text-sky-300 disabled:opacity-40"
                   >
                     <ImageIcon className="h-4 w-4" />
                   </button>
+                  <label
+                    title="勾选后跳过压缩，直接上传原始图片"
+                    className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-700/90 bg-slate-900 px-2.5 text-[11px] text-slate-300 hover:border-sky-500/70"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={keepOriginalImage}
+                      onChange={(e) => setKeepOriginalImage(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-sky-500"
+                    />
+                    原图
+                  </label>
                   <textarea
                     ref={textareaRef}
                     rows={3}

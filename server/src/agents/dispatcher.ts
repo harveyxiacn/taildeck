@@ -21,7 +21,8 @@ import type { TailDeckStore } from '../db/store.js';
 import type { GitEngine } from '../git/gitEngine.js';
 import { extractListeningPorts } from '../hosts/portForward.js';
 import type { ConfigManager } from '../platform/config.js';
-import { discoverBinaries, execBin, sendOsNotification, shQuote } from '../platform/env.js';
+import { discoverBinaries, execBin, sendOsNotification, shQuote, streamFileToProcess } from '../platform/env.js';
+import { buildSshArgs, execSshControl } from '../platform/ssh.js';
 import type { GitNativeSyncManager } from '../sync/gitNative.js';
 import type { MutagenManager } from '../sync/mutagen.js';
 import { assessToolRisk } from './riskPolicy.js';
@@ -226,6 +227,7 @@ interface ActiveExecution {
   hostId: string;
   engine: AgentEngine;
   aborted: boolean;
+  abortController: AbortController;
   startedAt: number;
   lastModel?: string;
   remoteLogPath?: string;
@@ -233,6 +235,49 @@ interface ActiveExecution {
   agentStarted: boolean;
   bytesRead: number;
   detectedPorts: Set<number>;
+}
+
+const IMAGE_UPLOAD_IDLE_TIMEOUT_MS = 30_000;
+const IMAGE_UPLOAD_TOTAL_TIMEOUT_MS = 180_000;
+const IMAGE_UPLOAD_CONCURRENCY = 3;
+
+interface HostUploadGate {
+  active: number;
+  waiters: Array<() => void>;
+}
+
+interface RemoteImageEntry {
+  localPath: string;
+  remoteName: string;
+  remotePath: string;
+}
+
+const hostUploadGates = new Map<string, HostUploadGate>();
+
+/** Process-wide per-host upload slot limiter (max 3 concurrent bulk SSH streams). */
+async function acquireHostImageSlot(key: string): Promise<() => void> {
+  let gate = hostUploadGates.get(key);
+  if (!gate) {
+    gate = { active: 0, waiters: [] };
+    hostUploadGates.set(key, gate);
+  }
+  const state = gate;
+  while (state.active >= IMAGE_UPLOAD_CONCURRENCY) {
+    await new Promise<void>((resolve) => state.waiters.push(resolve));
+  }
+  state.active++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    state.active--;
+    const next = state.waiters.shift();
+    if (next) {
+      next();
+    } else if (state.active === 0 && state.waiters.length === 0) {
+      if (hostUploadGates.get(key) === state) hostUploadGates.delete(key);
+    }
+  };
 }
 
 interface PendingApprovalInternal {
@@ -317,6 +362,7 @@ export class AgentDispatcher {
     const exec = this.active.get(threadId);
     if (!exec) return false;
     exec.aborted = true;
+    exec.abortController.abort();
     exec.child?.kill('SIGTERM');
     return true;
   }
@@ -524,6 +570,7 @@ export class AgentDispatcher {
       hostId: targetHostId,
       engine: targetEngine,
       aborted: false,
+      abortController: new AbortController(),
       startedAt: Date.now(),
       lastModel: resolvedModel,
       workspaceRoot: isLocalEngine ? path.resolve(updatedThread.projectPath) : undefined,
@@ -566,7 +613,8 @@ export class AgentDispatcher {
     const startByte = Math.max(1, run.byteOffset + 1);
     const quotedPath = quoteRemotePath(run.remoteLogPath);
     const cmd = `if [ -f ${quotedPath} ]; then tail -c +${startByte} ${quotedPath}; fi`;
-    const res = await execBin(sshBin, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', host.sshHost, `bash -lc ${shQuote(cmd)}`], {
+    const res = await execSshControl(sshBin, host.sshHost, `bash -lc ${shQuote(cmd)}`, {
+      connectTimeoutSec: 12,
       timeoutMs: 20000,
     });
     if (res.code !== 0) {
@@ -651,10 +699,128 @@ export class AgentDispatcher {
     return thread.title;
   }
 
-  private async transferImagesToRemote(host: HostConfig, remoteDir: string, localImages: string[]): Promise<string[]> {
+  private async transferImagesToRemote(
+    host: HostConfig,
+    remoteDir: string,
+    localImages: string[],
+    options: { signal?: AbortSignal } = {}
+  ): Promise<string[]> {
     if (localImages.length === 0) return [];
     const sshBin = discoverBinaries().ssh;
     if (!sshBin) return [];
+
+    if (process.env.TAILDECK_LEGACY_IMAGE_UPLOAD === '1') {
+      return this.transferImagesToRemoteLegacy(sshBin, host, remoteDir, localImages);
+    }
+
+    const imagesDir = `${remoteDir}/.taildeck-images`;
+    const entries: RemoteImageEntry[] = [];
+    for (const imgPath of localImages) {
+      try {
+        const data = fs.readFileSync(imgPath);
+        const hash12 = crypto.createHash('sha256').update(data).digest('hex').slice(0, 12);
+        const rawExt = path.extname(imgPath).toLowerCase();
+        const ext = /^\.[a-z0-9]+$/.test(rawExt) ? rawExt : '.png';
+        const rawStem = path.basename(imgPath, path.extname(imgPath));
+        const slug =
+          rawStem
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'image';
+        const remoteName = `${hash12}-${slug}${ext}`;
+        entries.push({
+          localPath: imgPath,
+          remoteName,
+          remotePath: `${imagesDir}/${remoteName}`,
+        });
+      } catch {
+        // Missing or unreadable local image: skip it.
+      }
+    }
+    if (entries.length === 0) return [];
+
+    const uniqueEntries = Array.from(new Map(entries.map((e) => [e.remoteName, e])).values());
+    const dirQ = quoteRemotePath(imagesDir);
+    const existsChecks = uniqueEntries
+      .map((e) => {
+        const remoteQ = quoteRemotePath(e.remotePath);
+        return `if [ -f ${remoteQ} ] && [ -s ${remoteQ} ]; then printf 'EXISTS\\t%s\\n' ${shQuote(e.remoteName)}; fi`;
+      })
+      .join('; ');
+    const checkCmd = `mkdir -p ${dirQ} && { ${existsChecks}; }`;
+    const checkRes = await execSshControl(sshBin, host.sshHost, checkCmd, {
+      connectTimeoutSec: 12,
+      timeoutMs: 20_000,
+    });
+    if (checkRes.code !== 0) return [];
+
+    const succeeded = new Set<string>();
+    for (const line of checkRes.stdout.split(/\r?\n/)) {
+      if (line.startsWith('EXISTS\t')) {
+        const name = line.slice('EXISTS\t'.length).trim();
+        if (name) succeeded.add(name);
+      }
+    }
+
+    const uploadOne = async (entry: RemoteImageEntry): Promise<void> => {
+      if (options.signal?.aborted) return;
+      const release = await acquireHostImageSlot(host.sshHost);
+      let tmpPath: string | null = null;
+      try {
+        if (options.signal?.aborted) return;
+        const nonce = crypto.randomBytes(4).toString('hex');
+        tmpPath = `${imagesDir}/.${entry.remoteName}.${process.pid}.${nonce}.part`;
+        const tmpQ = quoteRemotePath(tmpPath);
+        const dstQ = quoteRemotePath(entry.remotePath);
+        const cmd = `umask 077; tmp=${tmpQ}; dst=${dstQ}; trap 'rm -f "$tmp"' 0 1 2 15; cat > "$tmp" && mv -f "$tmp" "$dst"`;
+        const uploadRes = await streamFileToProcess(
+          sshBin,
+          buildSshArgs(host.sshHost, cmd, { mode: 'bulk', connectTimeoutSec: 12 }),
+          {
+            filePath: entry.localPath,
+            timeoutMs: IMAGE_UPLOAD_TOTAL_TIMEOUT_MS,
+            idleTimeoutMs: IMAGE_UPLOAD_IDLE_TIMEOUT_MS,
+            signal: options.signal,
+          }
+        );
+        if (uploadRes.code === 0) {
+          succeeded.add(entry.remoteName);
+          tmpPath = null;
+        } else if (tmpPath) {
+          await this.cleanupRemoteTempImage(sshBin, host, tmpPath);
+        }
+      } catch {
+        if (tmpPath) {
+          await this.cleanupRemoteTempImage(sshBin, host, tmpPath);
+        }
+      } finally {
+        release();
+      }
+    };
+
+    const pending = uniqueEntries.filter((e) => !succeeded.has(e.remoteName));
+    await Promise.all(pending.map((entry) => uploadOne(entry)));
+
+    return entries.filter((e) => succeeded.has(e.remoteName)).map((e) => e.remotePath);
+  }
+
+  private async cleanupRemoteTempImage(sshBin: string, host: HostConfig, tmpPath: string): Promise<void> {
+    try {
+      await execSshControl(sshBin, host.sshHost, `rm -f ${quoteRemotePath(tmpPath)}`, {
+        connectTimeoutSec: 8,
+        timeoutMs: 5000,
+      });
+    } catch {
+      // Best-effort cleanup of a partial remote upload.
+    }
+  }
+
+  private async transferImagesToRemoteLegacy(
+    sshBin: string,
+    host: HostConfig,
+    remoteDir: string,
+    localImages: string[]
+  ): Promise<string[]> {
     const uploadedPaths: string[] = [];
     for (const imgPath of localImages) {
       const safeName = `${Date.now()}-${sanitizeSlug(path.basename(imgPath, path.extname(imgPath)))}${path.extname(imgPath) || '.png'}`;
@@ -877,7 +1043,9 @@ export class AgentDispatcher {
       let remoteImages: string[] = [];
       if (localImages.length > 0) {
         try {
-          remoteImages = await this.transferImagesToRemote(host, remoteDir, localImages);
+          remoteImages = await this.transferImagesToRemote(host, remoteDir, localImages, {
+            signal: execEntry.abortController.signal,
+          });
           if (remoteImages.length > 0) {
             this.emitMessage(thread.id, 'system', 'system', `已上传 ${remoteImages.length} 张参考截图至远端工作区。`);
           }
@@ -889,6 +1057,11 @@ export class AgentDispatcher {
             `截图上传警告：${err instanceof Error ? err.message : String(err)}`
           );
         }
+      }
+
+      if (execEntry.aborted) {
+        this.emitMessage(thread.id, 'system', 'system', '任务已在截图上传阶段中止。');
+        return;
       }
 
       const finalPrompt =
@@ -932,7 +1105,7 @@ export class AgentDispatcher {
 
       const child = spawn(
         sshBin,
-        ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host.sshHost, remoteCmd],
+        buildSshArgs(host.sshHost, remoteCmd, { mode: 'stream', connectTimeoutSec: 15 }),
         {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,

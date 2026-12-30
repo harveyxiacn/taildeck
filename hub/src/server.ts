@@ -60,6 +60,14 @@ export async function createTailDeckHubServer(options: {
     }
   });
 
+  app.addContentTypeParser(
+    ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'application/octet-stream'],
+    { parseAs: 'buffer', bodyLimit: 10 * 1024 * 1024 },
+    (_req, body, done) => {
+      done(null, Buffer.isBuffer(body) ? body : Buffer.from(body));
+    }
+  );
+
   await app.register(cors, {
     origin: true,
     credentials: true,

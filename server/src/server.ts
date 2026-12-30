@@ -148,6 +148,55 @@ export async function createTailDeckServer(options: {
       done(err as Error);
     }
   });
+
+  const IMAGE_UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
+  const IMAGE_UPLOAD_CONTENT_TYPES = [
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+    'image/gif',
+    'application/octet-stream',
+  ];
+  app.addContentTypeParser(
+    IMAGE_UPLOAD_CONTENT_TYPES,
+    { parseAs: 'buffer', bodyLimit: IMAGE_UPLOAD_MAX_BYTES },
+    (_req, body, done) => {
+      done(null, body);
+    }
+  );
+
+  const detectImageMimeFromMagic = (buf: Buffer): { mimeType: string; ext: string } | null => {
+    if (
+      buf.length >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return { mimeType: 'image/png', ext: '.png' };
+    }
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return { mimeType: 'image/jpeg', ext: '.jpg' };
+    }
+    if (
+      buf.length >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return { mimeType: 'image/webp', ext: '.webp' };
+    }
+    if (buf.length >= 6) {
+      const sig = buf.subarray(0, 6).toString('ascii');
+      if (sig === 'GIF87a' || sig === 'GIF89a') {
+        return { mimeType: 'image/gif', ext: '.gif' };
+      }
+    }
+    return null;
+  };
   await app.register(cors, { origin: true, credentials: true });
   await app.register(websocket);
 
@@ -1151,6 +1200,55 @@ export async function createTailDeckServer(options: {
     fs.writeFileSync(fullPath, buf);
     return { path: fullPath, fileName, size: buf.length };
   });
+
+  // Raw binary image upload (PNG/JPEG/WebP/GIF) with magic-byte validation and atomic write.
+  app.post(
+    '/api/projects/:id/images',
+    { preHandler: requireAuth, bodyLimit: IMAGE_UPLOAD_MAX_BYTES },
+    async (req, reply) => {
+      const rawBody = req.body;
+      if (!Buffer.isBuffer(rawBody)) {
+        return reply.code(400).send({ error: '缺少图片内容' });
+      }
+      const buf: Buffer = rawBody;
+      if (buf.length === 0) {
+        return reply.code(400).send({ error: '缺少图片内容' });
+      }
+      if (buf.length > IMAGE_UPLOAD_MAX_BYTES) {
+        return reply.code(413).send({ error: '图片大小不能超过 10MB' });
+      }
+      const detected = detectImageMimeFromMagic(buf);
+      if (!detected) {
+        return reply.code(400).send({ error: '不支持的图片格式（仅支持 PNG/JPEG/WebP/GIF）' });
+      }
+      const q = (req.query || {}) as { filename?: string };
+      const rawName = typeof q.filename === 'string' && q.filename.trim() ? q.filename.trim() : 'screenshot';
+      const rawBase = path.basename(rawName, path.extname(rawName));
+      const baseName =
+        rawBase
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'screenshot';
+      const uploadsDir = path.join(getAppDataDir(), 'uploads');
+      fs.mkdirSync(uploadsDir, { recursive: true });
+      const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 6)}-${baseName}${detected.ext}`;
+      const fullPath = path.join(uploadsDir, fileName);
+      const partPath = `${fullPath}.part`;
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      try {
+        fs.writeFileSync(partPath, buf, { flag: 'wx', mode: 0o600 });
+        fs.renameSync(partPath, fullPath);
+      } catch (err) {
+        try {
+          if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+        } catch {
+          // ignore cleanup failure
+        }
+        throw err;
+      }
+      return { path: fullPath, fileName, size: buf.length, mimeType: detected.mimeType, sha256 };
+    }
+  );
 
   // --- v0.2 Git-Native Sync Manual Triggers ---
   app.post('/api/syncs/git-native/push', { preHandler: requireAuth }, async (req, reply) => {

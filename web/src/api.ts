@@ -224,6 +224,15 @@ export class UnauthorizedError extends Error {
   }
 }
 
+export class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+  }
+}
+
 export class NodeTokenRequiredError extends Error {
   readonly nodeId: string;
   constructor(nodeId: string, message?: string) {
@@ -282,9 +291,22 @@ async function rawRequest<T>(fullUrl: string, token: string, init: RequestInit =
     throw new UnauthorizedError(data.message || data.error || 'Unauthorized');
   }
   if (!res.ok) {
-    throw new Error(data.message || data.error || `HTTP ${res.status}`);
+    throw new HttpError(res.status, data.message || data.error || `HTTP ${res.status}`);
   }
   return data as T;
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const end = Math.min(bytes.length, i + chunkSize);
+    for (let j = i; j < end; j++) {
+      binary += String.fromCharCode(bytes[j]);
+    }
+  }
+  return btoa(binary);
 }
 
 async function request<T>(apiPath: string, init: RequestInit = {}): Promise<T> {
@@ -763,6 +785,35 @@ export const api = {
       `/api/projects/${encodeURIComponent(projectId)}/upload-image`,
       { method: 'POST', body: JSON.stringify(body) }
     ),
+  uploadImageBlob: async (
+    projectId: string,
+    blob: Blob,
+    filename: string
+  ): Promise<{ path: string; fileName: string; size: number; mimeType?: string; sha256?: string }> => {
+    const token = getSavedToken();
+    const mimeType = (blob.type || 'application/octet-stream').toLowerCase();
+    const url = resolveNodeApiPath(
+      `/api/projects/${encodeURIComponent(projectId)}/images?filename=${encodeURIComponent(filename)}`
+    );
+    try {
+      return await rawRequest<{ path: string; fileName: string; size: number; mimeType: string; sha256: string }>(
+        url,
+        token,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': mimeType },
+          body: blob,
+        }
+      );
+    } catch (err) {
+      // Older workstations lack the binary route (404) or reject the MIME type (415).
+      if (err instanceof HttpError && (err.status === 404 || err.status === 415)) {
+        const base64 = await blobToBase64(blob);
+        return api.uploadImage(projectId, { filename, mimeType, base64 });
+      }
+      throw err;
+    }
+  },
   gitNativePush: (body: { projectId: string; hostId: string; worktreePath?: string; worktreeSlug?: string }) =>
     request<{ remoteDir: string; commitSummary: string }>('/api/syncs/git-native/push', {
       method: 'POST',

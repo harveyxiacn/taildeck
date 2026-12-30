@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import type { PlatformInfo } from '@taildeck/shared';
 import { sanitizeSlug } from '@taildeck/shared';
 
@@ -94,9 +95,13 @@ export function findBinary(name: string, extraCandidates: string[] = []): string
 export function discoverBinaries(): PlatformInfo['binaries'] {
   const isMac = process.platform === 'darwin';
   const isWin = process.platform === 'win32';
+  const sshOverride = process.env.TAILDECK_SSH_BIN;
   return {
     git: findBinary('git'),
-    ssh: findBinary('ssh', isWin ? ['C:\\Windows\\System32\\OpenSSH\\ssh.exe'] : ['/usr/bin/ssh']),
+    ssh:
+      sshOverride && isExecutableFile(sshOverride)
+        ? sshOverride
+        : findBinary('ssh', isWin ? ['C:\\Windows\\System32\\OpenSSH\\ssh.exe'] : ['/usr/bin/ssh']),
     mutagen: findBinary('mutagen'),
     tailscale: findBinary(
       'tailscale',
@@ -259,6 +264,235 @@ export function execBin(
       child.stdin.write(options.input);
     }
     child.stdin.end();
+  });
+}
+
+export interface StreamProcessOptions {
+  filePath?: string;
+  input?: Buffer | Uint8Array | string;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  /** Hard limit for the entire process lifetime. */
+  timeoutMs?: number;
+  /** Kills the process when no I/O progress happens for this long. */
+  idleTimeoutMs?: number;
+  /** Maximum bytes retained from the tail of stderr (default 16 KiB). */
+  maxStderrBytes?: number;
+  signal?: AbortSignal;
+}
+
+export interface StreamProcessResult extends ExecResult {
+  timedOut: boolean;
+  idleTimedOut: boolean;
+  aborted: boolean;
+  bytesWritten: number;
+}
+
+const DEFAULT_MAX_STDERR_BYTES = 16 * 1024;
+
+/**
+ * Spawn a process and stream a file or Buffer into its stdin with backpressure,
+ * bounded stderr tail capture, total timeout, idle-progress timeout and abort.
+ * Designed for raw binary SSH pipe uploads.
+ */
+export function streamFileToProcess(
+  bin: string,
+  args: string[],
+  options: StreamProcessOptions = {}
+): Promise<StreamProcessResult> {
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      code: 130,
+      stdout: '',
+      stderr: 'Aborted',
+      timedOut: false,
+      idleTimedOut: false,
+      aborted: true,
+      bytesWritten: 0,
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    const maxStderrBytes = Math.max(1, options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES);
+    const child = spawn(bin, args, {
+      cwd: options.cwd,
+      env: options.env ? { ...process.env, ...options.env } : process.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    let stdout = '';
+    let stderrChunks: Buffer[] = [];
+    let stderrBytes = 0;
+    let bytesWritten = 0;
+    let settled = false;
+    let timedOut = false;
+    let idleTimedOut = false;
+    let aborted = false;
+
+    let totalTimer: NodeJS.Timeout | null = null;
+    let idleTimer: NodeJS.Timeout | null = null;
+    let source: Readable | null = null;
+    let sourceError: Error | null = null;
+
+    const appendStderr = (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+      stderrBytes += chunk.length;
+      while (stderrBytes > maxStderrBytes && stderrChunks.length > 0) {
+        const first = stderrChunks[0];
+        const excess = stderrBytes - maxStderrBytes;
+        if (first.length <= excess) {
+          stderrChunks.shift();
+          stderrBytes -= first.length;
+        } else {
+          stderrChunks[0] = first.subarray(excess);
+          stderrBytes -= excess;
+        }
+      }
+    };
+
+    const getStderr = () => Buffer.concat(stderrChunks).toString('utf8');
+
+    const killChild = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      const hardKill = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 2000);
+      hardKill.unref?.();
+    };
+
+    const clearTimers = () => {
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const onAbort = () => {
+      if (aborted) return;
+      aborted = true;
+      killChild();
+    };
+
+    const cleanup = () => {
+      clearTimers();
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onAbort);
+      }
+      if (source && !source.destroyed) {
+        source.destroy();
+      }
+    };
+
+    const touchProgress = () => {
+      if (!options.idleTimeoutMs || options.idleTimeoutMs <= 0 || idleTimedOut || timedOut) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (settled || timedOut || aborted) return;
+        idleTimedOut = true;
+        timedOut = true;
+        killChild();
+      }, options.idleTimeoutMs);
+    };
+
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      totalTimer = setTimeout(() => {
+        if (settled || aborted) return;
+        timedOut = true;
+        killChild();
+      }, options.timeoutMs);
+    }
+    touchProgress();
+
+    if (options.signal) {
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    child.stdout.on('data', (d: Buffer) => {
+      stdout += d.toString('utf8');
+      touchProgress();
+    });
+    child.stderr.on('data', (d: Buffer) => {
+      appendStderr(d);
+      touchProgress();
+    });
+    // Swallow EPIPE when the remote side closes early; the exit code reports the failure.
+    child.stdin.on('error', () => {
+      // ignore
+    });
+    child.stdin.on('drain', () => {
+      touchProgress();
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (sourceError) {
+        reject(sourceError);
+        return;
+      }
+      const finalCode = aborted ? 130 : timedOut ? 124 : code;
+      let stderr = getStderr();
+      if (idleTimedOut) {
+        stderr = `${stderr}\nCommand idle timed out after ${options.idleTimeoutMs}ms without progress`.trim();
+      } else if (timedOut) {
+        stderr = `${stderr}\nCommand timed out after ${options.timeoutMs}ms`.trim();
+      }
+      resolve({
+        code: finalCode,
+        stdout,
+        stderr,
+        timedOut,
+        idleTimedOut,
+        aborted,
+        bytesWritten,
+      });
+    });
+
+    if (options.filePath) {
+      source = fs.createReadStream(options.filePath);
+    } else if (options.input !== undefined) {
+      const buf = Buffer.isBuffer(options.input)
+        ? options.input
+        : typeof options.input === 'string'
+          ? Buffer.from(options.input)
+          : Buffer.from(options.input);
+      source = Readable.from([buf]);
+    }
+
+    if (source) {
+      source.on('data', (chunk: Buffer | string) => {
+        bytesWritten += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+        touchProgress();
+      });
+      source.on('error', (err: Error) => {
+        sourceError = err;
+        killChild();
+      });
+      source.pipe(child.stdin);
+    } else {
+      child.stdin.end();
+    }
   });
 }
 
