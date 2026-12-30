@@ -28,6 +28,7 @@ import { createTailDeckServer } from './server.js';
 import { GitNativeSyncManager } from './sync/gitNative.js';
 import {
   DEFAULT_IGNORES,
+  computeIgnoresHash,
   loadProjectIgnores,
   makeSyncSessionName,
   parseMutagenListOutput,
@@ -813,5 +814,81 @@ describe('sqlite store, config manager, and Fastify API', () => {
       await ctx.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('v0.2.2 integration fixes (host-approve, nested repo file search, ignores hash)', () => {
+  it('uses --permission-prompt-tool stdio for Claude host-approve and non-contradictory denial hint', () => {
+    const cmd = buildClaudeRemoteCommand({
+      remoteDir: '~/dev-tmp/mac/job-app',
+      prompt: 'hi',
+      resumeId: null,
+      policy: 'host-approve',
+      threadId: 'th_ha',
+    });
+    assert.ok(cmd.includes('--permission-prompt-tool stdio'), `Expected stdio prompt tool: ${cmd}`);
+    assert.ok(!cmd.includes('--permission-prompts host'), `Deprecated flag must not appear: ${cmd}`);
+
+    const haHint = formatPermissionDenialsSummary([{ tool_name: 'Bash', tool_input: { command: 'python3 hk.py' } }], 'host-approve');
+    assert.ok(haHint.includes('交互审批'));
+    assert.ok(!haHint.includes('请切换至 host-approve'));
+  });
+
+  it('indexes nested Git repositories and shallow private text files in GitEngine.listFiles', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'taildeck-nested-files-'));
+    try {
+      const git = new GitEngine();
+      await git.createBlankProject({ rootPath: tmp, name: 'parent-ws', initGit: true });
+      const parentDir = path.join(tmp, 'parent-ws');
+      const subDir = path.join(parentDir, 'hk-job-search');
+      fs.mkdirSync(path.join(subDir, '.claude/commands'), { recursive: true });
+      fs.mkdirSync(path.join(subDir, 'private'), { recursive: true });
+      fs.writeFileSync(path.join(subDir, '.gitignore'), 'private/\n', 'utf8');
+      fs.writeFileSync(path.join(subDir, '.claude/commands/hk.md'), '# HK workflow\n', 'utf8');
+      fs.writeFileSync(path.join(subDir, 'private/profile.json'), '{"name":"Harvey"}\n', 'utf8');
+      fs.writeFileSync(path.join(subDir, 'private/jobs.sqlite'), 'binary-db', 'utf8');
+      await execBin('git', ['init'], { cwd: subDir });
+      await execBin('git', ['config', 'user.email', 'test@taildeck.local'], { cwd: subDir });
+      await execBin('git', ['config', 'user.name', 'TailDeck'], { cwd: subDir });
+      await execBin('git', ['add', '.gitignore', '.claude/commands/hk.md'], { cwd: subDir });
+      await execBin('git', ['commit', '-m', 'init nested'], { cwd: subDir });
+
+      const hkMatches = await git.listFiles(parentDir, 'hk.md');
+      assert.ok(hkMatches.some((f) => f.path === 'hk-job-search/.claude/commands/hk.md'));
+
+      const profileMatches = await git.listFiles(parentDir, 'profile.json');
+      assert.ok(profileMatches.some((f) => f.path === 'hk-job-search/private/profile.json'));
+
+      const dbMatches = await git.listFiles(parentDir, 'jobs.sqlite');
+      assert.equal(dbMatches.length, 0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('computes deterministic ignores hash and parses ig label from mutagen list output', () => {
+    const h1 = computeIgnoresHash(['b', 'a', 'a']);
+    const h2 = computeIgnoresHash(['a', 'b']);
+    assert.equal(h1, h2);
+    assert.equal(h1.length, 10);
+
+    const parsed = parseMutagenListOutput(`
+--------------------------------------------------------------------------------
+Name: td-phoenix-mac-proj
+Identifier: sync_abc123
+Labels:
+\thost: oracle-phoenix
+\tig: ${h1}
+Alpha:
+\tURL: /tmp/proj
+\tConnected: Yes
+Beta:
+\tURL: oracle-phoenix:~/dev-tmp/mac/proj
+\tConnected: Yes
+Status: Watching for changes
+--------------------------------------------------------------------------------
+`);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].ignoresHash, h1);
   });
 });

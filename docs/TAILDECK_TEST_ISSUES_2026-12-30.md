@@ -181,3 +181,29 @@
 4. **实机回归验收**：
    - 重新 `npm run build` 并重启本机 `taildeck` 服务（4390 端口）。
    - 在不修改 Phoenix `/home/cc-game/.local/state` 权限的前提下，通过 TailDeck `POST /api/threads/:id/send` 对 `oracle-phoenix` 的 **Claude Code** 与 **Codex** 各跑通至少 **2 轮连续对话（含第 2 轮 `resume`）**，均返回 `exit code 0` 且成功读取/写回文件。
+
+
+---
+
+## 第二轮融合测试新发现问题与 v0.2.2 修复记录（2026-12-30 18:40–18:55）
+
+在 `v0.2.1` 发布后，针对 `Job application` 工作流开展了第二轮深度融合测试（文件检索、项目记忆注入、`host-approve` 双向交互审批、Claude → Codex Mission Control 流水线、Mutagen 自动回传与用量/审计统计），新发现并当场修复了 3 个真实问题：
+
+### [v0.2.2 · P0-4] `host-approve` 交互审批协议参数错误（`--permission-prompts host` 无法触发 `control_request`）
+
+- **实测现象**：在 Phoenix 上使用 `permissionPolicy: "host-approve"` 调用 Claude Code（`2.1.358`）执行 `python3 hk-job-search/hk.py list | head -n 5` 时，`pendingApprovals` 与 `/api/audit` 全程为空，Claude 直接触发 `system/permission_denied` 自动拒绝，且提示文案自相矛盾（`当前非交互策略 host-approve ... 请切换至 host-approve`）。
+- **根因**：Claude Code 双向 `stream-json` 交互审批需传 **`--permission-prompt-tool stdio`** 才会通过 stdout 发送 `control_request` (`subtype: "can_use_tool"`) 并等待 stdin `control_response`。
+- **修复**：
+  - `server/src/agents/dispatcher.ts`：远端（`buildClaudeRemoteCommand`）与本机（`executeLocalTurn`）均改为 `--permission-prompt-tool stdio`；
+  - `formatPermissionDenialsSummary`：针对 `host-approve` 输出准确提示文案，不再自相矛盾。
+
+### [v0.2.2 · P1-5] `@文件` 搜索（`GitEngine.listFiles`）漏掉嵌套 Git 子仓库与 `private/` 文本配置
+
+- **实测现象**：在 `Job application` 项目中搜索 `hk.md` 返回 `[]`，搜索 `profile.json` 仅命中 `job-workbench/tests/fixtures/synthetic-profile.json`，漏掉核心工作流文件 `hk-job-search/.claude/commands/hk.md` 与 `hk-job-search/private/profile.json`。
+- **根因**：`hk-job-search/` 为独立嵌套 Git 仓库，且 `private/` 在 `.gitignore` 中，顶层 `git ls-files` 不会进入子仓库或私有目录。
+- **修复**：`server/src/git/gitEngine.ts` 的 `listFiles` 自动扫描一级嵌套 `.git` 子仓库并拼接前缀，且在带查询关键字时浅层索引 `private/` 目录下的非二进制文本/配置文件（排除 `*.sqlite*`、`*.pdf`、`*.docx` 等二进制文件）。
+
+### [v0.2.2 · P1-6] 已有 Mutagen 会话无法感知 `.taildeckignore` 或 `DEFAULT_IGNORES` 变更
+
+- **根因**：`MutagenManager.startSync` 复用已有会话时未记录或对比忽略列表指纹，导致升级后新加的 `*.sqlite-wal`、`*.sqlite-shm` 或项目 `.taildeckignore` 无法应用到旧会话。
+- **修复**：`server/src/sync/mutagen.ts` 新增 `computeIgnoresHash` 并写入 Mutagen `--label ig=<hash>`，解析透传到 `SyncSessionInfo.ignoresHash`，并在 `POST /api/syncs/start` 支持 `forceRecreate: true` 无损重建同步会话（不删除远端文件）以应用最新忽略规则。

@@ -572,20 +572,51 @@ export class GitEngine {
 
   async listFiles(cwd: string, query = '', limit = 80): Promise<ProjectFileEntry[]> {
     const q = query.trim().toLowerCase();
-    const skipDirs = new Set(['.git', 'node_modules', 'dist', 'build', 'target', '.next', '.venv', 'venv', '__pycache__', '.cache']);
+    const skipDirs = new Set(['.git', 'node_modules', 'dist', 'build', 'target', '.next', '.nuxt', '.venv', 'venv', '__pycache__', '.cache']);
+    const textExts = new Set(['.md', '.json', '.txt', '.csv', '.py', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.yml', '.yaml', '.toml', '.sql', '.sh']);
     const resolvedCwd = path.resolve(cwd);
 
-    let relPaths: string[] = [];
-    if (fs.existsSync(path.join(resolvedCwd, '.git'))) {
-      const res = await this.runGit(resolvedCwd, ['ls-files', '--cached', '--others', '--exclude-standard'], undefined, 6000);
+    const seen = new Set<string>();
+    const addPath = (p: string) => {
+      const normalized = p.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (normalized && !seen.has(normalized)) seen.add(normalized);
+    };
+
+    const collectGitRepo = async (repoDir: string, prefix: string) => {
+      if (!fs.existsSync(path.join(repoDir, '.git'))) return;
+      const res = await this.runGit(repoDir, ['ls-files', '--cached', '--others', '--exclude-standard'], undefined, 6000);
       if (res.code === 0 && res.stdout.trim()) {
-        relPaths = res.stdout.split(/\r?\n/).filter(Boolean);
+        for (const line of res.stdout.split(/\r?\n/)) {
+          const item = line.trim();
+          if (!item || item.endsWith('/')) continue;
+          addPath(prefix ? `${prefix}/${item}` : item);
+        }
       }
+    };
+
+    // 1. Top-level Git repository
+    await collectGitRepo(resolvedCwd, '');
+
+    // 2. Immediate nested Git repositories (e.g. monorepo/subproject like hk-job-search/)
+    try {
+      const rootEntries = fs.readdirSync(resolvedCwd, { withFileTypes: true });
+      const nestedRepos: Array<{ dir: string; name: string }> = [];
+      for (const entry of rootEntries) {
+        if (!entry.isDirectory() || skipDirs.has(entry.name) || entry.name.startsWith('.')) continue;
+        const childDir = path.join(resolvedCwd, entry.name);
+        if (fs.existsSync(path.join(childDir, '.git'))) {
+          nestedRepos.push({ dir: childDir, name: entry.name });
+        }
+      }
+      await Promise.all(nestedRepos.map((r) => collectGitRepo(r.dir, r.name)));
+    } catch {
+      // Ignore unreadable root entries
     }
 
-    if (relPaths.length === 0) {
+    // 3. Fallback full walk for non-Git projects
+    if (seen.size === 0) {
       const walk = (dir: string, prefix: string, depth: number) => {
-        if (depth > 5 || relPaths.length >= 2000) return;
+        if (depth > 5 || seen.size >= 2500) return;
         let entries: fs.Dirent[];
         try {
           entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -593,18 +624,71 @@ export class GitEngine {
           return;
         }
         for (const e of entries) {
-          if (e.name.startsWith('.') && e.name !== '.env.example') continue;
+          if (e.name.startsWith('.') && e.name !== '.env.example' && e.name !== '.claude' && e.name !== '.taildeckignore') continue;
           if (e.isDirectory()) {
             if (skipDirs.has(e.name)) continue;
             walk(path.join(dir, e.name), prefix ? `${prefix}/${e.name}` : e.name, depth + 1);
           } else if (e.isFile()) {
-            relPaths.push(prefix ? `${prefix}/${e.name}` : e.name);
+            addPath(prefix ? `${prefix}/${e.name}` : e.name);
           }
         }
       };
       walk(resolvedCwd, '', 0);
+    } else if (q) {
+      // 4. When searching explicitly, also index shallow non-binary text/config files under local ignored `private/` directories (depth <= 3)
+      const privateRoots: Array<{ dir: string; prefix: string }> = [];
+      if (fs.existsSync(path.join(resolvedCwd, 'private'))) {
+        privateRoots.push({ dir: path.join(resolvedCwd, 'private'), prefix: 'private' });
+      }
+      try {
+        for (const entry of fs.readdirSync(resolvedCwd, { withFileTypes: true })) {
+          if (!entry.isDirectory() || skipDirs.has(entry.name) || entry.name.startsWith('.')) continue;
+          const nestedPrivate = path.join(resolvedCwd, entry.name, 'private');
+          if (fs.existsSync(nestedPrivate)) {
+            privateRoots.push({ dir: nestedPrivate, prefix: `${entry.name}/private` });
+          }
+        }
+      } catch {
+        // ignore
+      }
+      const walkPrivateBfs = (rootDir: string, rootPrefix: string) => {
+        const queue: Array<{ dir: string; prefix: string; depth: number }> = [
+          { dir: rootDir, prefix: rootPrefix, depth: 0 },
+        ];
+        let visitedDirs = 0;
+        let matchedCount = 0;
+        while (queue.length > 0 && visitedDirs < 300 && matchedCount < 200) {
+          const cur = queue.shift()!;
+          visitedDirs++;
+          let entries: fs.Dirent[];
+          try {
+            entries = fs.readdirSync(cur.dir, { withFileTypes: true });
+          } catch {
+            continue;
+          }
+          const subdirs: Array<{ dir: string; prefix: string; depth: number }> = [];
+          for (const e of entries) {
+            if (e.name.startsWith('.') || skipDirs.has(e.name)) continue;
+            const rel = `${cur.prefix}/${e.name}`;
+            if (e.isFile()) {
+              if (textExts.has(path.extname(e.name).toLowerCase()) && rel.toLowerCase().includes(q)) {
+                addPath(rel);
+                matchedCount++;
+                if (matchedCount >= 200) break;
+              }
+            } else if (e.isDirectory() && cur.depth < 3) {
+              subdirs.push({ dir: path.join(cur.dir, e.name), prefix: rel, depth: cur.depth + 1 });
+            }
+          }
+          for (const sd of subdirs) queue.push(sd);
+        }
+      };
+      for (const pr of privateRoots) {
+        walkPrivateBfs(pr.dir, pr.prefix);
+      }
     }
 
+    const relPaths = Array.from(seen);
     const filtered = q ? relPaths.filter((p) => p.toLowerCase().includes(q)) : relPaths;
     return filtered.slice(0, Math.min(limit, 300)).map((p) => ({
       path: p,

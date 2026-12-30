@@ -77,6 +77,7 @@ export interface SyncSessionInfo {
   stagingBytesTotal?: string;
   stagingProgressRaw?: string;
   currentFile?: string;
+  ignoresHash?: string;
   worktreeSlug?: string;
 }
 

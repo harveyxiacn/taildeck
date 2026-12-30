@@ -2,7 +2,7 @@
 
 跨平台本地主仓（**macOS / Windows / Ubuntu / CachyOS**）+ **Tailscale 点对点零中转** + 远端 VPS 真实执行 **Claude Code & Codex** 的统一 AI 开发工作台（支持 **Web UI + Rust/Tauri v2 原生桌面端**）。
 
-## 核心特性（v0.2.1）
+## 核心特性（v0.2.2）
 
 - **代码总仓与 GitHub 推送全在本地**：支持管理多个本地根目录（`~/Projects`、`E:\Project`、`/mnt/work`），内置新建项目 / 克隆仓库 / 导入已有目录（含原生系统文件夹选择器）、实时带行号 Hunk Diff、一键 AI 生成 Commit 信息、本地 Commit & Push 到 GitHub，远端 VPS 永不保存 GitHub 密钥。
 - **Agent & Harness 扫描 / 安装 / 升级中心**：一键扫描本机及每台 Tailscale VPS 上已安装的 14 款主流 AI 编码 Agent 与终端 Harness（`Claude Code`、`Codex`、`Gemini CLI`、`OpenCode`、`Aider`、`Goose`、`Cline`、`Amp`、`Rex`、`Mutagen`、`tmux`、`Zellij`、`gh`、`Tailscale`），在线检测 npm / GitHub 最新版本并支持一键安装与升级。

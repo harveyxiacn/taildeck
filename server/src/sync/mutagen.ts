@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { HostConfig, SyncSessionInfo } from '@taildeck/shared';
@@ -52,6 +53,11 @@ export function loadProjectIgnores(localPath: string, extraIgnores: string[] = [
     patterns.push(line);
   }
   return Array.from(new Set(patterns));
+}
+
+export function computeIgnoresHash(ignores: string[]): string {
+  const normalized = Array.from(new Set(ignores.map((s) => s.trim()).filter(Boolean))).sort().join('\n');
+  return crypto.createHash('sha1').update(normalized).digest('hex').slice(0, 10);
 }
 
 export function makeSyncSessionName(hostAlias: string, workstationId: string, dirSlug: string): string {
@@ -219,6 +225,7 @@ export function parseMutagenListOutput(raw: string): SyncSessionInfo[] {
       stagingBytesTotal,
       stagingProgressRaw,
       currentFile,
+      ignoresHash: labels.ig || undefined,
       worktreeSlug: labels.wt || undefined,
     });
   }
@@ -298,6 +305,7 @@ export class MutagenManager {
     worktreeSlug?: string;
     withGit?: boolean;
     extraIgnores?: string[];
+    forceRecreate?: boolean;
     initialSyncTimeoutMs?: number;
     flushTimeoutMs?: number;
     onProgress?: (session: SyncSessionInfo, allSessions: SyncSessionInfo[]) => void;
@@ -317,11 +325,15 @@ export class MutagenManager {
     const sessionName = makeSyncSessionName(input.host.alias, input.workstationId, dirSlug);
     const remoteDir = buildRemoteDevPath(input.host.remoteDevRoot, input.workstationId, dirSlug);
     const remoteParent = path.posix.dirname(remoteDir);
+    const ignores = loadProjectIgnores(resolvedLocal, input.extraIgnores);
+    const ignoresHash = computeIgnoresHash(ignores);
 
     const existing = (await this.listSessions()).find(
       (s) => s.name === sessionName || (path.resolve(s.localPath) === resolvedLocal && s.hostId === input.host.id)
     );
-    if (existing) {
+    if (existing && input.forceRecreate) {
+      await this.stopSync(existing.name, { cleanRemote: false });
+    } else if (existing) {
       if (existing.paused) {
         await this.resumeSync(existing.name);
       }
@@ -372,6 +384,8 @@ export class MutagenManager {
       `ws=${sanitizeSlug(input.workstationId)}`,
       '--label',
       `proj=${sanitizeSlug(input.projectSlug)}`,
+      '--label',
+      `ig=${ignoresHash}`,
     ];
 
     if (input.worktreeSlug) {
@@ -384,7 +398,6 @@ export class MutagenManager {
       args.push('--ignore-vcs');
     }
 
-    const ignores = loadProjectIgnores(resolvedLocal, input.extraIgnores);
     for (const pattern of ignores) {
       args.push('--ignore', pattern);
     }

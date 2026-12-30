@@ -1,6 +1,6 @@
 # Maintainer: harveyxiacn
 pkgname=taildeck
-pkgver=0.2.1
+pkgver=0.2.2
 pkgrel=1
 pkgdesc="Cross-platform local-first remote agent workbench over Tailscale, Mutagen, Rex, Claude & Codex"
 arch=('any')

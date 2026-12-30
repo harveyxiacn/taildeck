@@ -611,6 +611,7 @@ export async function createTailDeckServer(options: {
       worktreePath?: string;
       worktreeSlug?: string;
       withGit?: boolean;
+      forceRecreate?: boolean;
     };
     const host = configManager.get().hosts.find((h) => h.id === body.hostId);
     if (!host) return reply.code(404).send({ error: '主机不存在' });
@@ -623,6 +624,7 @@ export async function createTailDeckServer(options: {
       worktreeSlug: body.worktreeSlug,
       withGit: body.withGit ?? configManager.get().defaultWithGit,
       extraIgnores: configManager.get().syncIgnores,
+      forceRecreate: Boolean(body.forceRecreate),
       onProgress: (_session, allSessions) => {
         broadcast({ type: 'sync_updated', sessions: allSessions });
       },

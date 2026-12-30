@@ -86,7 +86,7 @@ export function buildClaudeRemoteCommand(options: {
     parts.push('--resume', shQuote(resumeId));
   }
   if (policy === 'host-approve') {
-    parts.push('--input-format', 'stream-json', '--permission-prompts', 'host');
+    parts.push('--input-format', 'stream-json', '--permission-prompt-tool', 'stdio');
     const inner = `set -o pipefail; ${walBootstrap}; cd ${remoteDir} && printf "__TAILDECK_CWD__:%s\\n" "$PWD" >&2 && ${parts.join(' ')} | tee "$WAL_FILE"`;
     return `bash -lc ${shQuote(inner)}`;
   }
@@ -164,6 +164,9 @@ export function formatPermissionDenialsSummary(denials: unknown[], policy: Permi
     .map(([tool, n]) => `${tool}×${n}`)
     .join(', ');
   const sampleText = samples.length > 0 ? `；示例：${samples.join(' / ')}` : '';
+  if (policy === 'host-approve') {
+    return `⚠️ 有 ${denials.length} 次工具调用在交互审批中未被批准（${countText}${sampleText}）。可在审批弹窗点击批准，或隔离开发机切换至 bypass。`;
+  }
   return `⚠️ 有 ${denials.length} 次工具调用被拒绝（${countText}${sampleText}）。当前非交互策略 ${policy} 会拒绝未预授权的 Bash/WebSearch；如需审批执行请切换至 host-approve，隔离开发机可切换至 bypass。`;
 }
 
@@ -614,7 +617,7 @@ export class AgentDispatcher {
         args.push('--resume', thread.remoteSessionId);
       }
       if (useBidi) {
-        args.push('--input-format', 'stream-json', '--permission-prompts', 'host');
+        args.push('--input-format', 'stream-json', '--permission-prompt-tool', 'stdio');
       } else {
         if (thread.permissionPolicy === 'acceptEdits') args.push('--permission-mode', 'acceptEdits');
         else if (thread.permissionPolicy === 'bypass') args.push('--dangerously-skip-permissions');
