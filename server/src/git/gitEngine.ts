@@ -762,6 +762,29 @@ export class GitEngine {
     }
   }
 
+  async deleteCheckpointRef(cwd: string, gitRef: string): Promise<void> {
+    if (!gitRef.startsWith('refs/taildeck/checkpoints/')) return;
+    if (!fs.existsSync(path.join(cwd, '.git'))) return;
+    await this.runGit(cwd, ['update-ref', '-d', gitRef], undefined, 8000);
+  }
+
+  async pruneCheckpointRefs(cwd: string, keep = 80): Promise<number> {
+    if (!fs.existsSync(path.join(cwd, '.git'))) return 0;
+    const res = await this.runGit(
+      cwd,
+      ['for-each-ref', '--sort=-creatordate', '--format=%(refname)', 'refs/taildeck/checkpoints'],
+      undefined,
+      8000
+    );
+    if (res.code !== 0 || !res.stdout.trim()) return 0;
+    const refs = res.stdout.split(/\r?\n/).map((r) => r.trim()).filter((r) => r.startsWith('refs/taildeck/checkpoints/'));
+    const toDelete = refs.slice(Math.max(0, keep));
+    for (const ref of toDelete) {
+      await this.runGit(cwd, ['update-ref', '-d', ref], undefined, 5000);
+    }
+    return toDelete.length;
+  }
+
   async restoreCheckpoint(cwd: string, commitSha: string): Promise<void> {
     if (!fs.existsSync(path.join(cwd, '.git'))) {
       throw new Error('目标目录不是 Git 仓库，无法回滚 Checkpoint');

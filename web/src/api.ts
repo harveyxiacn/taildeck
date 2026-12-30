@@ -126,7 +126,7 @@ export const api = {
     request<{ host: HostConfig; hosts: HostConfig[] }>('/api/hosts', { method: 'POST', body: JSON.stringify(host) }),
   deleteHost: (hostId: string) => request<{ hosts: HostConfig[] }>(`/api/hosts/${encodeURIComponent(hostId)}`, { method: 'DELETE' }),
   probeMetrics: () => request<{ metrics: HostMetrics[] }>('/api/hosts/metrics'),
-  runOps: (hostId: string, body: { commandId?: string; customCommand?: string }) =>
+  runOps: (hostId: string, body: { commandId?: string; customCommand?: string; timeoutMs?: number }) =>
     request<{ code: number | null; stdout: string; stderr: string }>(`/api/hosts/${encodeURIComponent(hostId)}/ops`, {
       method: 'POST',
       body: JSON.stringify(body),

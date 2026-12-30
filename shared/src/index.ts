@@ -14,6 +14,12 @@ export function buildRemoteDevPath(remoteDevRoot: string, workstationId: string,
   return `${base}/${sanitizeSlug(workstationId)}/${sanitizeSlug(dirSlug)}`;
 }
 
+export function buildRemoteGitNativePath(remoteDevRoot: string, workstationId: string, dirSlug: string): string {
+  const base = remoteDevRoot.replace(/\/+$/, '');
+  const gitBase = base === '~' ? '~/taildeck-git' : `${base}-git`;
+  return `${gitBase}/${sanitizeSlug(workstationId)}/${sanitizeSlug(dirSlug)}`;
+}
+
 export function parseAgentMention(
   text: string,
   hosts: Array<{ id: string; alias: string }>,

@@ -147,11 +147,13 @@ const MessageItem = memo(function MessageItem({
   expanded,
   onToggleExpand,
   onFileClick,
+  onSwitchPolicy,
 }: {
   m: MessageRecord;
   expanded: boolean;
   onToggleExpand: (id: string) => void;
   onFileClick: (filePath: string) => void;
+  onSwitchPolicy?: (policy: PermissionPolicy) => void;
 }) {
   if (m.role === 'user') {
     const attachments = Array.isArray(m.meta?.attachments) ? (m.meta?.attachments as string[]) : [];
@@ -235,6 +237,35 @@ const MessageItem = memo(function MessageItem({
             {m.kind === 'tool_use' && m.meta?.input ? JSON.stringify(m.meta.input, null, 2) : m.content}
           </pre>
         )}
+      </div>
+    );
+  }
+
+  if (m.kind === 'result' && Boolean(m.meta?.hasPermissionDenials)) {
+    return (
+      <div className="rounded-lg border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-100">
+        <div className="flex items-start gap-2">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <pre className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed">{m.content}</pre>
+            {onSwitchPolicy && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <button
+                  onClick={() => onSwitchPolicy('host-approve')}
+                  className="rounded bg-amber-600/80 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-amber-500"
+                >
+                  切换为 host-approve（交互审批）
+                </button>
+                <button
+                  onClick={() => onSwitchPolicy('bypass')}
+                  className="rounded border border-amber-500/40 bg-slate-900/70 px-2 py-0.5 text-[10px] text-amber-200 hover:bg-slate-800"
+                >
+                  切换为 bypass（仅限隔离 dev VPS）
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
       </div>
     );
   }
@@ -467,10 +498,13 @@ export default function App() {
             setPendingApprovals((prev) => prev.filter((a) => a.id !== event.approvalId));
           } else if (event.type === 'sync_updated') {
             setSyncs(event.sessions);
-            api
-              .listProjects(true)
-              .then((res) => setProjects(res.projects))
-              .catch(() => undefined);
+            setProjects((prev) =>
+              prev.map((p) => {
+                const matchedPaths = new Set([p.localPath, ...p.worktrees.map((w) => w.path)]);
+                const nextSyncs = event.sessions.filter((s) => matchedPaths.has(s.localPath));
+                return nextSyncs.length > 0 || p.syncs.length > 0 ? { ...p, syncs: nextSyncs } : p;
+              })
+            );
           } else if (event.type === 'host_metrics') {
             setMetrics((prev) => {
               const idx = prev.findIndex((m) => m.hostId === event.metrics.hostId);
@@ -1405,14 +1439,41 @@ export default function App() {
                           )}
                           {!p.isWritable && <span className="rounded bg-rose-500/20 px-1 text-rose-300">只读卷</span>}
                           {activeSync ? (
-                            <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 text-emerald-300">
+                            <span
+                              className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 text-emerald-300"
+                              title={
+                                activeSync.stagingProgressRaw ||
+                                activeSync.currentFile ||
+                                activeSync.status
+                              }
+                            >
                               <Cloud className="h-2.5 w-2.5" />
                               {activeSync.hostId.replace('oracle-', '')}
+                              {activeSync.status !== 'Watching for changes' &&
+                                (activeSync.progressPct !== undefined
+                                  ? ` · ${Math.round(activeSync.progressPct)}%`
+                                  : ` · ${activeSync.status}`)}
                             </span>
                           ) : (
                             <span className="text-slate-500">未同步</span>
                           )}
                         </div>
+                        {activeSync && activeSync.status !== 'Watching for changes' && (
+                          <div className="mt-1 space-y-0.5">
+                            <div className="h-1 w-full overflow-hidden rounded-full bg-slate-800">
+                              <div
+                                className="h-full bg-emerald-400 transition-all"
+                                style={{ width: `${Math.min(100, Math.max(4, activeSync.progressPct ?? 10))}%` }}
+                              />
+                            </div>
+                            <div className="truncate font-mono text-[9px] text-slate-400">
+                              {activeSync.stagingBytesDone && activeSync.stagingBytesTotal
+                                ? `${activeSync.stagingBytesDone}/${activeSync.stagingBytesTotal}`
+                                : activeSync.status}
+                              {activeSync.currentFile ? ` · ${activeSync.currentFile}` : ''}
+                            </div>
+                          </div>
+                        )}
 
                         {isSel && p.isWritable && (
                           <div
@@ -1835,6 +1896,13 @@ export default function App() {
                         expanded={Boolean(expandedBlocks[m.id])}
                         onToggleExpand={handleToggleExpand}
                         onFileClick={handleFileClick}
+                        onSwitchPolicy={(nextPolicy) => {
+                          setPermissionPolicy(nextPolicy);
+                          if (selectedThreadId) {
+                            void api.updateThread(selectedThreadId, { permissionPolicy: nextPolicy }).catch(() => {});
+                          }
+                          toast(`已切换权限策略为 ${nextPolicy}，可直接重发任务`, 'info');
+                        }}
                       />
                     ))}
 
@@ -2011,12 +2079,13 @@ export default function App() {
                     <select
                       value={permissionPolicy}
                       onChange={(e) => setPermissionPolicy(e.target.value as PermissionPolicy)}
+                      title="acceptEdits 在非交互 -p 模式下仅自动放行文件编辑，会拒绝未预授权的 Bash 与 WebSearch；如需审批后运行命令请选择 host-approve。"
                       className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300"
                     >
-                      <option value="acceptEdits">自动编辑工作区 (推荐)</option>
-                      <option value="host-approve">零信任分级审批 (Claude)</option>
-                      <option value="default">保守自动审核</option>
-                      <option value="bypass">完全放行 (慎用)</option>
+                      <option value="acceptEdits">自动编辑工作区（拒绝未授权 Bash/Web）</option>
+                      <option value="host-approve">零信任分级审批 host-approve (Claude)</option>
+                      <option value="default">保守自动审核 (default)</option>
+                      <option value="bypass">完全放行 bypass (仅限隔离 dev VPS)</option>
                     </select>
 
                     {selectedEngine !== 'local-claude' && (
@@ -2024,12 +2093,20 @@ export default function App() {
                         <select
                           value={syncMode}
                           onChange={(e) => setSyncMode(e.target.value as SyncBackendMode)}
-                          title="Mutagen 实时增量同步；Git-native 轻量补丁同步（无额外守护进程）"
+                          title="Mutagen 实时增量同步；Git-native 轻量补丁同步（独立 -git 目录，不含 .gitignore 忽略文件与未跟踪大文件）"
                           className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
                         >
                           <option value="mutagen">Mutagen</option>
                           <option value="git-native">Git-native</option>
                         </select>
+                        {syncMode === 'git-native' && (
+                          <span
+                            className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300"
+                            title="Git-native 使用隔离远端目录，不会同步 .gitignore 忽略文件与未跟踪大文件"
+                          >
+                            不含 .gitignore/大文件
+                          </span>
+                        )}
                         {syncMode === 'mutagen' && (
                           <label className="flex items-center gap-1 text-[11px] text-slate-400">
                             <input

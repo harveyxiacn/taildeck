@@ -20,6 +20,7 @@ export interface HostConfig {
   user: string;
   role: HostRole;
   remoteDevRoot: string;
+  remoteStateRoot?: string;
   defaultEngine: AgentEngine;
   rexEnabled: boolean;
   notes?: string;
@@ -69,6 +70,13 @@ export interface SyncSessionInfo {
   withGit: boolean;
   alphaFiles: number;
   betaFiles: number;
+  progressPct?: number;
+  stagingFilesDone?: number;
+  stagingFilesTotal?: number;
+  stagingBytesDone?: string;
+  stagingBytesTotal?: string;
+  stagingProgressRaw?: string;
+  currentFile?: string;
   worktreeSlug?: string;
 }
 
@@ -433,6 +441,7 @@ export interface TailDeckConfig {
   hosts: HostConfig[];
   notifyOnComplete: boolean;
   defaultWithGit: boolean;
+  syncIgnores?: string[];
   theme?: ThemePreference;
 }
 

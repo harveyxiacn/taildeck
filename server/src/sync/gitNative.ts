@@ -1,25 +1,56 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import type { HostConfig } from '@taildeck/shared';
-import { buildRemoteDevPath, sanitizeSlug } from '@taildeck/shared';
+import type { HostConfig, SyncSessionInfo } from '@taildeck/shared';
+import { buildRemoteGitNativePath, sanitizeSlug } from '@taildeck/shared';
 import { discoverBinaries, execBin, shQuote } from '../platform/env.js';
 
+export type ActiveMutagenLookup = (localPath: string, hostId: string, remoteDir: string) => Promise<SyncSessionInfo | undefined>;
+
 export class GitNativeSyncManager {
+  constructor(private readonly findActiveMutagen?: ActiveMutagenLookup) {}
+
+  resolveRemoteDir(host: HostConfig, workstationId: string, projectSlug: string, worktreeSlug?: string): string {
+    const dirSlug = worktreeSlug ? sanitizeSlug(`${projectSlug}--${worktreeSlug}`) : sanitizeSlug(projectSlug);
+    return buildRemoteGitNativePath(host.remoteDevRoot, workstationId, dirSlug);
+  }
+
   async pushSnapshot(input: {
     localPath: string;
     host: HostConfig;
     workstationId: string;
     projectSlug: string;
     worktreeSlug?: string;
+    activeSessions?: SyncSessionInfo[];
   }): Promise<{ remoteDir: string; commitSummary: string }> {
     const git = discoverBinaries().git;
     const ssh = discoverBinaries().ssh;
     if (!git || !ssh) throw new Error('Git-native 同步需要本机同时安装 git 与 ssh');
 
-    const dirSlug = input.worktreeSlug
-      ? sanitizeSlug(`${input.projectSlug}--${input.worktreeSlug}`)
-      : sanitizeSlug(input.projectSlug);
-    const remoteDir = buildRemoteDevPath(input.host.remoteDevRoot, input.workstationId, dirSlug);
+    const resolvedLocal = path.resolve(input.localPath);
+    const remoteDir = this.resolveRemoteDir(input.host, input.workstationId, input.projectSlug, input.worktreeSlug);
+
+    // Belt-and-suspenders safety guard against deleting a Mutagen-synced remote directory
+    if (!remoteDir || remoteDir === '/' || remoteDir === '~' || !remoteDir.includes('-git/')) {
+      throw new Error(`非法的 Git-native 远端目录路径: ${remoteDir}`);
+    }
+
+    const remoteUrl = `${input.host.sshHost}:${remoteDir}`;
+    let conflict = input.activeSessions?.find(
+      (s) =>
+        s.remotePath === remoteUrl ||
+        (!s.paused && path.resolve(s.localPath) === resolvedLocal && s.hostId === input.host.id)
+    );
+    if (!conflict && this.findActiveMutagen) {
+      conflict = await this.findActiveMutagen(resolvedLocal, input.host.id, remoteDir);
+    }
+    if (conflict) {
+      throw Object.assign(
+        new Error(
+          `检测到该目录在 ${input.host.id} 上存在活跃 Mutagen 会话（${conflict.name}），为避免触发双向误删本地文件，请先暂停或停止该 Mutagen 同步后再使用 Git-native 推送。`
+        ),
+        { statusCode: 409 }
+      );
+    }
 
     // Create a clean temporary tree including tracked + unstaged + untracked (respecting .gitignore) via git write-tree
     const headCheck = await execBin(git, ['rev-parse', '--verify', 'HEAD'], { cwd: input.localPath });
@@ -71,7 +102,7 @@ export class GitNativeSyncManager {
 
     return {
       remoteDir,
-      commitSummary: `已通过 Git-native 推送干净快照至 ${input.host.sshHost}:${remoteDir}`,
+      commitSummary: `已通过 Git-native 推送干净快照至 ${input.host.sshHost}:${remoteDir}（提示：不包含 .gitignore 忽略文件与未跟踪大文件）`,
     };
   }
 
@@ -86,10 +117,7 @@ export class GitNativeSyncManager {
     const ssh = discoverBinaries().ssh;
     if (!git || !ssh) throw new Error('Git-native 回传需要本机同时安装 git 与 ssh');
 
-    const dirSlug = input.worktreeSlug
-      ? sanitizeSlug(`${input.projectSlug}--${input.worktreeSlug}`)
-      : sanitizeSlug(input.projectSlug);
-    const remoteDir = buildRemoteDevPath(input.host.remoteDevRoot, input.workstationId, dirSlug);
+    const remoteDir = this.resolveRemoteDir(input.host, input.workstationId, input.projectSlug, input.worktreeSlug);
 
     // Diff all remote modifications (tracked + new untracked files) since the taildeck base commit
     const diffCmd = `cd ${remoteDir} && git add -N . && git diff --binary HEAD`;

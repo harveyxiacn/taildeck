@@ -139,6 +139,9 @@ export class ConfigManager {
         hosts: Array.isArray(parsed.hosts) && parsed.hosts.length > 0 ? parsed.hosts : fallback.hosts,
         notifyOnComplete: typeof parsed.notifyOnComplete === 'boolean' ? parsed.notifyOnComplete : fallback.notifyOnComplete,
         defaultWithGit: typeof parsed.defaultWithGit === 'boolean' ? parsed.defaultWithGit : fallback.defaultWithGit,
+        syncIgnores: Array.isArray(parsed.syncIgnores)
+          ? parsed.syncIgnores.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim())
+          : undefined,
         theme: parsed.theme && typeof parsed.theme.id === 'string' ? parsed.theme : undefined,
       };
       return merged;
@@ -169,6 +172,9 @@ export class ConfigManager {
         ? Array.from(new Set(patch.importedProjects.map((p) => path.resolve(expandHome(p.trim()))).filter(Boolean)))
         : this.config.importedProjects || [],
       hosts: patch.hosts ? patch.hosts : this.config.hosts,
+      syncIgnores: patch.syncIgnores
+        ? Array.from(new Set(patch.syncIgnores.map((p) => p.trim()).filter(Boolean)))
+        : this.config.syncIgnores,
     };
     this.config = next;
     this.writeDisk(next);

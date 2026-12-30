@@ -5,6 +5,7 @@ import path from 'node:path';
 import type {
   AgentEngine,
   AgentRoleConfig,
+  CheckpointRecord,
   HostConfig,
   MessageRecord,
   PendingApproval,
@@ -14,7 +15,7 @@ import type {
   ThreadRecord,
   WsServerEvent,
 } from '@taildeck/shared';
-import { buildRemoteDevPath, parseAgentMention, sanitizeSlug } from '@taildeck/shared';
+import { buildRemoteDevPath, buildRemoteGitNativePath, parseAgentMention, sanitizeSlug } from '@taildeck/shared';
 import type { TailDeckStore } from '../db/store.js';
 import type { GitEngine } from '../git/gitEngine.js';
 import { extractListeningPorts } from '../hosts/portForward.js';
@@ -23,6 +24,148 @@ import { discoverBinaries, execBin, sendOsNotification, shQuote } from '../platf
 import type { GitNativeSyncManager } from '../sync/gitNative.js';
 import type { MutagenManager } from '../sync/mutagen.js';
 import { assessToolRisk } from './riskPolicy.js';
+
+export function quoteRemotePath(remotePath: string): string {
+  if (remotePath.startsWith('$HOME/')) {
+    const rest = remotePath.slice('$HOME/'.length).replace(/(["\\$`])/g, '\\$1');
+    return `"$HOME/${rest}"`;
+  }
+  return shQuote(remotePath);
+}
+
+export function buildRemoteWalBootstrap(threadId: string, remoteStateRoot?: string): string {
+  const safeId = threadId.replace(/[^a-zA-Z0-9._-]+/g, '-') || 'run';
+  const fileName = `${safeId}.jsonl`;
+  const candidates: string[] = [];
+  if (remoteStateRoot && remoteStateRoot.trim()) {
+    const trimmed = remoteStateRoot.trim().replace(/\/+$/, '');
+    if (trimmed === '~') {
+      candidates.push('"$HOME/runs"');
+    } else if (trimmed.startsWith('~/')) {
+      const rest = trimmed.slice(2).replace(/(["\\$`])/g, '\\$1');
+      candidates.push(`"$HOME/${rest}/runs"`);
+    } else {
+      candidates.push(shQuote(`${trimmed}/runs`));
+    }
+  }
+  candidates.push(
+    '"${XDG_STATE_HOME:-$HOME/.local/state}/taildeck/runs"',
+    '"$HOME/.taildeck/runs"',
+    '"$HOME/dev-tmp/.taildeck-runs"',
+    '"/tmp/taildeck-runs-$(id -u)"'
+  );
+  return [
+    'WAL_DIR=""',
+    'WAL_ERRS=""',
+    `for d in ${candidates.join(' ')}; do if mkdir -p "$d" 2>/dev/null && [ -w "$d" ] && { [ ! -e "$d/${fileName}" ] || [ -w "$d/${fileName}" ]; }; then WAL_DIR="$d"; break; else _err=$(mkdir -p "$d" 2>&1 || true); [ -z "$_err" ] && _err="not writable"; WAL_ERRS="$WAL_ERRS [$d: $_err]"; fi; done`,
+    'if [ -z "$WAL_DIR" ]; then echo "TailDeck WAL error: no writable directory (tried:$WAL_ERRS)" >&2; exit 1; fi',
+    `WAL_FILE="$WAL_DIR/${fileName}"`,
+    'printf "__TAILDECK_WAL__:%s\\n" "$WAL_FILE" >&2',
+  ].join('; ');
+}
+
+export function buildClaudeRemoteCommand(options: {
+  remoteDir: string;
+  prompt: string;
+  resumeId: string | null;
+  policy: PermissionPolicy;
+  threadId: string;
+  remoteStateRoot?: string;
+}): string {
+  const { remoteDir, prompt, resumeId, policy, threadId, remoteStateRoot } = options;
+  const walBootstrap = buildRemoteWalBootstrap(threadId, remoteStateRoot);
+  const parts: string[] = [
+    'claude',
+    '-p',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+  ];
+  if (resumeId) {
+    parts.push('--resume', shQuote(resumeId));
+  }
+  if (policy === 'host-approve') {
+    parts.push('--input-format', 'stream-json', '--permission-prompts', 'host');
+    const inner = `set -o pipefail; ${walBootstrap}; cd ${remoteDir} && printf "__TAILDECK_CWD__:%s\\n" "$PWD" >&2 && ${parts.join(' ')} | tee "$WAL_FILE"`;
+    return `bash -lc ${shQuote(inner)}`;
+  }
+  if (policy === 'acceptEdits') {
+    parts.push('--permission-mode', 'acceptEdits');
+  } else if (policy === 'bypass') {
+    parts.push('--dangerously-skip-permissions');
+  }
+  parts.push(shQuote(prompt));
+  const inner = `set -o pipefail; ${walBootstrap}; cd ${remoteDir} && printf "__TAILDECK_CWD__:%s\\n" "$PWD" >&2 && (${parts.join(' ')} < /dev/null) | tee "$WAL_FILE"`;
+  return `bash -lc ${shQuote(inner)}`;
+}
+
+export function buildCodexRemoteCommand(options: {
+  remoteDir: string;
+  prompt: string;
+  resumeId: string | null;
+  policy: PermissionPolicy;
+  threadId: string;
+  remoteStateRoot?: string;
+  remoteImages?: string[];
+}): string {
+  const { remoteDir, prompt, resumeId, policy, threadId, remoteStateRoot, remoteImages = [] } = options;
+  const walBootstrap = buildRemoteWalBootstrap(threadId, remoteStateRoot);
+  const flags: string[] = ['--json', '--skip-git-repo-check'];
+  if (policy === 'bypass') {
+    flags.push('--dangerously-bypass-approvals-and-sandbox');
+  } else if (policy === 'acceptEdits') {
+    if (!resumeId) {
+      flags.push('-s', 'workspace-write');
+    }
+    flags.push('-c', shQuote('approval_policy="never"'));
+  } else {
+    if (!resumeId) {
+      flags.push('-s', 'workspace-write');
+    }
+    flags.push('--approvals-reviewer', 'auto-review');
+  }
+
+  for (const img of remoteImages) {
+    flags.push('-i', shQuote(img));
+  }
+
+  const cmd = resumeId
+    ? `codex exec resume ${shQuote(resumeId)} ${flags.join(' ')} ${shQuote(prompt)} < /dev/null`
+    : `codex exec -C ${remoteDir} ${flags.join(' ')} ${shQuote(prompt)} < /dev/null`;
+  const inner = `set -o pipefail; ${walBootstrap}; cd ${remoteDir} && printf "__TAILDECK_CWD__:%s\\n" "$PWD" >&2 && (${cmd}) | tee "$WAL_FILE"`;
+  return `bash -lc ${shQuote(inner)}`;
+}
+
+export function formatPermissionDenialsSummary(denials: unknown[], policy: PermissionPolicy): string {
+  if (!Array.isArray(denials) || denials.length === 0) return '';
+  const counts = new Map<string, number>();
+  const samples: string[] = [];
+  for (const raw of denials) {
+    const d = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const tool = String(d.tool_name || d.tool || 'Tool');
+    counts.set(tool, (counts.get(tool) || 0) + 1);
+    if (samples.length < 4) {
+      const inp = (d.tool_input && typeof d.tool_input === 'object' ? d.tool_input : d.input && typeof d.input === 'object' ? d.input : {}) as Record<string, unknown>;
+      const detail =
+        typeof inp.command === 'string'
+          ? inp.command.slice(0, 60)
+          : typeof inp.query === 'string'
+            ? inp.query.slice(0, 60)
+            : typeof inp.file_path === 'string'
+              ? inp.file_path.slice(0, 60)
+              : typeof inp.url === 'string'
+                ? inp.url.slice(0, 60)
+                : '';
+      samples.push(detail ? `${tool}(${detail})` : tool);
+    }
+  }
+  const countText = Array.from(counts.entries())
+    .map(([tool, n]) => `${tool}×${n}`)
+    .join(', ');
+  const sampleText = samples.length > 0 ? `；示例：${samples.join(' / ')}` : '';
+  return `⚠️ 有 ${denials.length} 次工具调用被拒绝（${countText}${sampleText}）。当前非交互策略 ${policy} 会拒绝未预授权的 Bash/WebSearch；如需审批执行请切换至 host-approve，隔离开发机可切换至 bypass。`;
+}
 
 interface ActiveExecution {
   child: ChildProcess | null;
@@ -33,6 +176,8 @@ interface ActiveExecution {
   startedAt: number;
   lastModel?: string;
   remoteLogPath?: string;
+  workspaceRoot?: string;
+  agentStarted: boolean;
   bytesRead: number;
   detectedPorts: Set<number>;
 }
@@ -153,11 +298,11 @@ export class AgentDispatcher {
     }
   }
 
-  private async maybeCreateCheckpoint(thread: ThreadRecord, label: string): Promise<void> {
+  private async maybeCreateCheckpoint(thread: ThreadRecord, label: string): Promise<CheckpointRecord | null> {
     try {
-      if (!fs.existsSync(path.join(thread.projectPath, '.git'))) return;
+      if (!fs.existsSync(path.join(thread.projectPath, '.git'))) return null;
       const snap = await this.git.createCheckpointSnapshot(thread.projectPath, label);
-      if (!snap) return;
+      if (!snap) return null;
       const cp = this.store.addCheckpoint({
         threadId: thread.id,
         projectId: thread.projectId,
@@ -169,8 +314,24 @@ export class AgentDispatcher {
         dirtyCount: snap.dirtyCount,
       });
       this.broadcast({ type: 'checkpoint_created', checkpoint: cp });
+      return cp;
     } catch {
       // Never block execution if checkpoint snapshot fails
+      return null;
+    }
+  }
+
+  private async cleanupOrphanCheckpoint(cp: CheckpointRecord | null): Promise<void> {
+    if (!cp) return;
+    try {
+      await this.git.deleteCheckpointRef(cp.projectPath, cp.gitRef);
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      this.store.deleteCheckpoint(cp.id);
+    } catch {
+      // ignore cleanup error
     }
   }
 
@@ -278,6 +439,8 @@ export class AgentDispatcher {
       engine: targetEngine,
       aborted: false,
       startedAt: Date.now(),
+      workspaceRoot: isLocalEngine ? path.resolve(updatedThread.projectPath) : undefined,
+      agentStarted: false,
       bytesRead: 0,
       detectedPorts: new Set<number>(),
     };
@@ -310,8 +473,12 @@ export class AgentDispatcher {
     const sshBin = discoverBinaries().ssh;
     if (!sshBin) throw new Error('未找到本机 ssh 可执行文件');
 
+    if (!run.remoteLogPath || run.remoteLogPath.startsWith('pending:')) {
+      throw new Error('远端 WAL 日志路径尚未建立（任务可能在前置阶段即失败）');
+    }
     const startByte = Math.max(1, run.byteOffset + 1);
-    const cmd = `if [ -f ${run.remoteLogPath} ]; then tail -c +${startByte} ${run.remoteLogPath}; fi`;
+    const quotedPath = quoteRemotePath(run.remoteLogPath);
+    const cmd = `if [ -f ${quotedPath} ]; then tail -c +${startByte} ${quotedPath}; fi`;
     const res = await execBin(sshBin, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', host.sshHost, `bash -lc ${shQuote(cmd)}`], {
       timeoutMs: 20000,
     });
@@ -425,14 +592,15 @@ export class AgentDispatcher {
     checkpointLabel: string,
     execEntry: ActiveExecution
   ): Promise<void> {
+    let checkpoint: CheckpointRecord | null = null;
     try {
-      await this.maybeCreateCheckpoint(thread, `执行前快照: ${checkpointLabel}`);
-
       const claudeBin = discoverBinaries().claude;
       if (!claudeBin) {
         this.emitMessage(thread.id, 'system', 'error', '本机未找到 claude CLI，请先在「Agent 中心」安装或切换到 VPS 主机');
         return;
       }
+
+      checkpoint = await this.maybeCreateCheckpoint(thread, `执行前快照: ${checkpointLabel}`);
 
       const finalPrompt =
         localImages.length > 0
@@ -507,6 +675,10 @@ export class AgentDispatcher {
         });
       });
 
+      if (!execEntry.agentStarted && (execEntry.aborted || !execEntry.child)) {
+        await this.cleanupOrphanCheckpoint(checkpoint);
+      }
+
       const latest = this.store.getThread(thread.id);
       const notifTitle = 'TailDeck · @local-claude 已完成';
       const notifBody = latest ? latest.title : '本机任务已结束';
@@ -543,21 +715,24 @@ export class AgentDispatcher {
     const dirSlug = thread.worktreeSlug
       ? sanitizeSlug(`${projectSlug}--${thread.worktreeSlug}`)
       : projectSlug;
-    const remoteDir = buildRemoteDevPath(host.remoteDevRoot, cfg.workstationId, dirSlug);
-    const remoteLogPath = `$HOME/.local/state/taildeck/runs/${thread.id}.jsonl`;
-    execEntry.remoteLogPath = remoteLogPath;
+    const remoteDir =
+      syncMode === 'git-native'
+        ? buildRemoteGitNativePath(host.remoteDevRoot, cfg.workstationId, dirSlug)
+        : buildRemoteDevPath(host.remoteDevRoot, cfg.workstationId, dirSlug);
+    if (remoteDir.startsWith('/')) {
+      execEntry.workspaceRoot = remoteDir;
+    }
 
     let syncName: string | undefined;
+    let checkpoint: CheckpointRecord | null = null;
     try {
-      await this.maybeCreateCheckpoint(thread, `执行前快照: ${checkpointLabel}`);
-
       try {
         if (syncMode === 'git-native') {
           this.emitMessage(
             thread.id,
             'system',
             'system',
-            `正在通过 Git-native 模式推送快照到 ${host.sshHost}:${remoteDir}...`
+            `正在通过 Git-native 模式推送快照到 ${host.sshHost}:${remoteDir}（不包含 .gitignore 与未跟踪大文件）...`
           );
           const pushed = await this.gitNative.pushSnapshot({
             localPath: thread.projectPath,
@@ -581,6 +756,11 @@ export class AgentDispatcher {
             projectSlug,
             worktreeSlug: thread.worktreeSlug || undefined,
             withGit,
+            extraIgnores: cfg.syncIgnores,
+            isAborted: () => execEntry.aborted,
+            onProgress: (_session, allSessions) => {
+              this.broadcast({ type: 'sync_updated', sessions: allSessions });
+            },
           });
           syncName = syncSession.name;
           const allSessions = await this.mutagen.listSessions();
@@ -629,20 +809,29 @@ export class AgentDispatcher {
         return;
       }
 
-      this.store.upsertRemoteRun({
-        threadId: thread.id,
-        hostId: host.id,
-        engine: thread.engine,
-        remoteLogPath,
-        byteOffset: 0,
-        status: 'running',
-      });
+      // Create checkpoint only after sync and preflight checks succeed to avoid orphan refs on early failures
+      checkpoint = await this.maybeCreateCheckpoint(thread, `执行前快照: ${checkpointLabel}`);
 
       const useBidirectionalClaude = thread.engine === 'claude' && thread.permissionPolicy === 'host-approve';
       const remoteCmd =
         thread.engine === 'claude'
-          ? this.buildClaudeRemoteCommand(remoteDir, finalPrompt, thread.remoteSessionId || null, thread.permissionPolicy, remoteLogPath)
-          : this.buildCodexRemoteCommand(remoteDir, finalPrompt, thread.remoteSessionId || null, thread.permissionPolicy, remoteLogPath, remoteImages);
+          ? buildClaudeRemoteCommand({
+              remoteDir,
+              prompt: finalPrompt,
+              resumeId: thread.remoteSessionId || null,
+              policy: thread.permissionPolicy,
+              threadId: thread.id,
+              remoteStateRoot: host.remoteStateRoot,
+            })
+          : buildCodexRemoteCommand({
+              remoteDir,
+              prompt: finalPrompt,
+              resumeId: thread.remoteSessionId || null,
+              policy: thread.permissionPolicy,
+              threadId: thread.id,
+              remoteStateRoot: host.remoteStateRoot,
+              remoteImages,
+            });
 
       const child = spawn(
         sshBin,
@@ -667,6 +856,33 @@ export class AgentDispatcher {
 
       let stdoutBuf = '';
       let stderrBuf = '';
+      let stderrLineBuf = '';
+
+      const consumeStderrLine = (rawLine: string) => {
+        if (rawLine.startsWith('__TAILDECK_WAL__:')) {
+          const resolvedWal = rawLine.slice('__TAILDECK_WAL__:'.length).trim();
+          if (resolvedWal) {
+            execEntry.remoteLogPath = resolvedWal;
+            this.store.upsertRemoteRun({
+              threadId: thread.id,
+              hostId: host.id,
+              engine: thread.engine,
+              remoteLogPath: resolvedWal,
+              byteOffset: execEntry.bytesRead,
+              status: 'running',
+            });
+          }
+          return;
+        }
+        if (rawLine.startsWith('__TAILDECK_CWD__:')) {
+          const resolvedCwd = rawLine.slice('__TAILDECK_CWD__:'.length).trim();
+          if (resolvedCwd.startsWith('/')) {
+            execEntry.workspaceRoot = resolvedCwd;
+          }
+          return;
+        }
+        stderrBuf += `${rawLine}\n`;
+      };
 
       child.stdout.on('data', (chunk: Buffer) => {
         execEntry.bytesRead += chunk.length;
@@ -685,7 +901,12 @@ export class AgentDispatcher {
       });
 
       child.stderr.on('data', (chunk: Buffer) => {
-        stderrBuf += chunk.toString('utf8');
+        stderrLineBuf += chunk.toString('utf8');
+        const lines = stderrLineBuf.split(/\r?\n/);
+        stderrLineBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          consumeStderrLine(line);
+        }
       });
 
       await new Promise<void>((resolve) => {
@@ -699,15 +920,21 @@ export class AgentDispatcher {
             if (thread.engine === 'claude') this.handleClaudeLine(thread.id, stdoutBuf.trim(), child);
             else this.handleCodexLine(thread.id, stdoutBuf.trim());
           }
+          if (stderrLineBuf) {
+            consumeStderrLine(stderrLineBuf);
+            stderrLineBuf = '';
+          }
 
-          this.store.upsertRemoteRun({
-            threadId: thread.id,
-            hostId: host.id,
-            engine: thread.engine,
-            remoteLogPath,
-            byteOffset: execEntry.bytesRead,
-            status: 'done',
-          });
+          if (execEntry.remoteLogPath) {
+            this.store.upsertRemoteRun({
+              threadId: thread.id,
+              hostId: host.id,
+              engine: thread.engine,
+              remoteLogPath: execEntry.remoteLogPath,
+              byteOffset: execEntry.bytesRead,
+              status: 'done',
+            });
+          }
 
           // Clear any dangling approvals for this thread
           for (const [id, entry] of this.approvals.entries()) {
@@ -731,6 +958,11 @@ export class AgentDispatcher {
           resolve();
         });
       });
+
+      if (!execEntry.agentStarted && checkpoint) {
+        await this.cleanupOrphanCheckpoint(checkpoint);
+        checkpoint = null;
+      }
 
       // Pull changes back to local workspace
       if (syncMode === 'git-native') {
@@ -787,67 +1019,6 @@ export class AgentDispatcher {
     }
   }
 
-  private buildClaudeRemoteCommand(
-    remoteDir: string,
-    prompt: string,
-    resumeId: string | null,
-    policy: PermissionPolicy,
-    remoteLogPath: string
-  ): string {
-    const parts: string[] = [
-      'claude',
-      '-p',
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      '--include-partial-messages',
-    ];
-    if (resumeId) {
-      parts.push('--resume', shQuote(resumeId));
-    }
-    if (policy === 'host-approve') {
-      parts.push('--input-format', 'stream-json', '--permission-prompts', 'host');
-      const inner = `set -o pipefail; mkdir -p "$HOME/.local/state/taildeck/runs" && cd ${remoteDir} && ${parts.join(' ')} | tee ${remoteLogPath}`;
-      return `bash -lc ${shQuote(inner)}`;
-    }
-    if (policy === 'acceptEdits') {
-      parts.push('--permission-mode', 'acceptEdits');
-    } else if (policy === 'bypass') {
-      parts.push('--dangerously-skip-permissions');
-    }
-    parts.push(shQuote(prompt));
-    const inner = `set -o pipefail; mkdir -p "$HOME/.local/state/taildeck/runs" && cd ${remoteDir} && (${parts.join(' ')} < /dev/null) | tee ${remoteLogPath}`;
-    return `bash -lc ${shQuote(inner)}`;
-  }
-
-  private buildCodexRemoteCommand(
-    remoteDir: string,
-    prompt: string,
-    resumeId: string | null,
-    policy: PermissionPolicy,
-    remoteLogPath: string,
-    remoteImages: string[] = []
-  ): string {
-    const flags: string[] = ['--json', '--skip-git-repo-check'];
-    if (policy === 'bypass') {
-      flags.push('--dangerously-bypass-approvals-and-sandbox');
-    } else if (policy === 'acceptEdits') {
-      flags.push('-s', 'workspace-write', '-c', shQuote('approval_policy="never"'));
-    } else {
-      flags.push('-s', 'workspace-write', '--approvals-reviewer', 'auto-review');
-    }
-
-    for (const img of remoteImages) {
-      flags.push('-i', shQuote(img));
-    }
-
-    const cmd = resumeId
-      ? `codex exec resume ${shQuote(resumeId)} ${flags.join(' ')} ${shQuote(prompt)} < /dev/null`
-      : `codex exec -C ${remoteDir} ${flags.join(' ')} ${shQuote(prompt)} < /dev/null`;
-    const inner = `set -o pipefail; mkdir -p "$HOME/.local/state/taildeck/runs" && cd ${remoteDir} && (${cmd}) | tee ${remoteLogPath}`;
-    return `bash -lc ${shQuote(inner)}`;
-  }
-
   private handleClaudeLine(threadId: string, line: string, child: ChildProcess | null, isReplay = false): void {
     if (!line.startsWith('{')) return;
     let evt: Record<string, unknown>;
@@ -865,7 +1036,11 @@ export class AgentDispatcher {
     }
 
     if (type === 'system' && evt.subtype === 'init') {
-      if (exec && typeof evt.model === 'string') exec.lastModel = evt.model;
+      if (exec) {
+        exec.agentStarted = true;
+        if (typeof evt.model === 'string') exec.lastModel = evt.model;
+        if (typeof evt.cwd === 'string' && evt.cwd.startsWith('/')) exec.workspaceRoot = evt.cwd;
+      }
       this.emitMessage(threadId, 'system', 'system', `会话已就绪 · 模型 ${String(evt.model || 'claude')}`, {
         sessionId,
         model: evt.model,
@@ -875,6 +1050,7 @@ export class AgentDispatcher {
     }
 
     if (type === 'control_request' && !isReplay && child) {
+      if (exec) exec.agentStarted = true;
       const requestId = String(evt.request_id || crypto.randomUUID());
       const req = (evt.request || {}) as Record<string, unknown>;
       const toolName = String(req.tool_name || req.subtype || 'Tool');
@@ -893,6 +1069,7 @@ export class AgentDispatcher {
         toolInput: input,
         hostRole: host?.role || 'dev',
         policy: thread?.permissionPolicy || 'host-approve',
+        workspaceRoot: exec?.workspaceRoot,
       });
 
       const sendAllowOrDeny = (approved: boolean) => {
@@ -987,6 +1164,7 @@ export class AgentDispatcher {
     }
 
     if (type === 'assistant') {
+      if (exec) exec.agentStarted = true;
       if (!isReplay) this.broadcast({ type: 'message_draft_clear', threadId });
       const message = (evt.message || {}) as Record<string, unknown>;
       if (exec && typeof message.model === 'string') exec.lastModel = message.model;
@@ -1035,6 +1213,7 @@ export class AgentDispatcher {
     }
 
     if (type === 'result') {
+      if (exec) exec.agentStarted = true;
       const durationMs =
         typeof evt.duration_ms === 'number' ? evt.duration_ms : exec ? Date.now() - exec.startedAt : 0;
       const costUsd = typeof evt.total_cost_usd === 'number' ? evt.total_cost_usd : 0;
@@ -1044,6 +1223,7 @@ export class AgentDispatcher {
       const cachedTokens =
         (Number(usage.cache_read_input_tokens) || 0) + (Number(usage.cache_creation_input_tokens) || 0);
       const outputTokens = Number(usage.output_tokens) || 0;
+      const denials = Array.isArray(evt.permission_denials) ? evt.permission_denials : [];
 
       const thread = this.store.getThread(threadId);
       if (thread && !isReplay) {
@@ -1062,17 +1242,21 @@ export class AgentDispatcher {
         });
       }
 
+      const policy = thread?.permissionPolicy || 'acceptEdits';
       const summaryParts = [
         isError ? '执行出错' : '本轮完成',
         durationMs ? `${(durationMs / 1000).toFixed(1)}s` : null,
         costUsd > 0 ? `$${costUsd.toFixed(4)}` : null,
       ].filter(Boolean);
+      const denialSummary = denials.length > 0 ? `\n${formatPermissionDenialsSummary(denials, policy)}` : '';
 
-      this.emitMessage(threadId, 'system', isError ? 'error' : 'result', summaryParts.join(' · '), {
+      this.emitMessage(threadId, 'system', isError ? 'error' : 'result', `${summaryParts.join(' · ')}${denialSummary}`, {
         durationMs,
         costUsd,
         usage: evt.usage,
-        permissionDenials: evt.permission_denials,
+        permissionDenials: denials.length > 0 ? denials : evt.permission_denials,
+        hasPermissionDenials: denials.length > 0,
+        policy,
       });
 
       // Close stdin for bidirectional stream-json once result arrives
@@ -1094,6 +1278,7 @@ export class AgentDispatcher {
     const exec = this.active.get(threadId);
     const type = String(evt.type || '');
     if (type === 'thread.started' && typeof evt.thread_id === 'string') {
+      if (exec) exec.agentStarted = true;
       this.store.updateThread(threadId, { remoteSessionId: evt.thread_id });
       this.emitMessage(threadId, 'system', 'system', `Codex 会话已就绪 · ${evt.thread_id.slice(0, 12)}`, {
         threadId: evt.thread_id,
@@ -1102,6 +1287,7 @@ export class AgentDispatcher {
     }
 
     if (type === 'item.completed' && evt.item && typeof evt.item === 'object') {
+      if (exec) exec.agentStarted = true;
       const item = evt.item as Record<string, unknown>;
       const itemType = String(item.type || '');
       if (itemType === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
@@ -1139,6 +1325,7 @@ export class AgentDispatcher {
     }
 
     if (type === 'turn.completed') {
+      if (exec) exec.agentStarted = true;
       const usage = (evt.usage || {}) as Record<string, unknown>;
       const inputTokens = Number(usage.input_tokens) || 0;
       const cachedTokens = Number(usage.cached_input_tokens) || 0;

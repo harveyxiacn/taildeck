@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { HostRole, PermissionPolicy, RiskAssessment, RiskLevel } from '@taildeck/shared';
 
 const CRITICAL_CMD_PATTERNS: Array<{ re: RegExp; reason: string }> = [
@@ -47,16 +48,16 @@ export function assessToolRisk(input: {
     reasons.push(`访问敏感路径：${filePath}`);
   }
 
-  // Path escape check
-  if (
-    filePath &&
-    workspaceRoot &&
-    filePath.startsWith('/') &&
-    !workspaceRoot.startsWith('~') &&
-    !filePath.startsWith(workspaceRoot)
-  ) {
-    level = maxRisk(level, 'high');
-    reasons.push(`目标路径超出当前临时工作区 (${workspaceRoot})`);
+  // Path escape check (normalized to prevent ../ traversal and sibling-prefix bypass)
+  if (filePath && workspaceRoot && !workspaceRoot.startsWith('~')) {
+    const normRoot = path.posix.normalize(workspaceRoot).replace(/\/+$/, '');
+    const resolvedTarget = filePath.startsWith('/')
+      ? path.posix.normalize(filePath)
+      : path.posix.normalize(path.posix.join(normRoot, filePath));
+    if (resolvedTarget !== normRoot && !resolvedTarget.startsWith(`${normRoot}/`)) {
+      level = maxRisk(level, 'high');
+      reasons.push(`目标路径超出当前临时工作区 (${normRoot})`);
+    }
   }
 
   if (READ_ONLY_TOOLS.has(toolName)) {
@@ -80,7 +81,13 @@ export function assessToolRisk(input: {
         reasons.push(rule.reason);
       }
     }
-    if (/^\s*(ls|pwd|cat|head|tail|git\s+(status|diff|log|branch)|rg|grep|find|wc)\b/.test(command) && level === 'medium') {
+    const hasShellMetachars = /[;&|`$<>()\r\n\0]/.test(command);
+    const isSimpleReadOnlyCmd = /^\s*(ls|pwd|cat|head|tail|git\s+(status|diff|log|branch)|rg|grep|find|wc)\b/.test(command);
+    const hasMutatingReadOnlyFlag =
+      /^\s*find\b.*\s-(?:exec|execdir|ok|okdir|delete|fprint|fprintf)\b/.test(command) ||
+      /^\s*rg\b.*\s--pre\b/.test(command) ||
+      /^\s*git\s+branch\b.*\s(?:-[dDmMcCf]|--delete|--move|--copy|--force)\b/.test(command);
+    if (!hasShellMetachars && isSimpleReadOnlyCmd && !hasMutatingReadOnlyFlag && level === 'medium') {
       level = 'low';
       reasons.push('只读 Shell 检查命令');
     }

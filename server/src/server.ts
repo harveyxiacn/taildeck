@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
@@ -74,7 +75,15 @@ export async function createTailDeckServer(options: {
   const store = new TailDeckStore(options.dbPath);
   store.seedDefaultRoles(configManager.get().hosts[0]?.id || 'dev-vps');
   const mutagen = new MutagenManager();
-  const gitNative = new GitNativeSyncManager();
+  const gitNative = new GitNativeSyncManager(async (localPath, hostId, remoteDir) => {
+    const sessions = await mutagen.listSessions();
+    const resolved = path.resolve(localPath);
+    return sessions.find(
+      (s) =>
+        s.remotePath.endsWith(`:${remoteDir}`) ||
+        (!s.paused && path.resolve(s.localPath) === resolved && s.hostId === hostId)
+    );
+  });
   const git = new GitEngine();
   const ops = new HostOpsManager();
   const runner = new LocalRunner();
@@ -262,6 +271,7 @@ export async function createTailDeckServer(options: {
       user: (body.user || 'ubuntu').trim(),
       role: body.role === 'prod' ? 'prod' : 'dev',
       remoteDevRoot: (body.remoteDevRoot || '~/dev-tmp').trim(),
+      remoteStateRoot: body.remoteStateRoot?.trim() || undefined,
       defaultEngine: body.defaultEngine === 'codex' ? 'codex' : 'claude',
       rexEnabled: body.rexEnabled !== false,
       notes: body.notes?.trim() || '',
@@ -291,7 +301,7 @@ export async function createTailDeckServer(options: {
 
   app.post('/api/hosts/:id/ops', { preHandler: requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string };
-    const body = (req.body || {}) as { commandId?: string; customCommand?: string };
+    const body = (req.body || {}) as { commandId?: string; customCommand?: string; timeoutMs?: number };
     const host = configManager.get().hosts.find((h) => h.id === id);
     if (!host) return reply.code(404).send({ error: '主机不存在' });
 
@@ -303,7 +313,9 @@ export async function createTailDeckServer(options: {
     }
     if (!command) return reply.code(400).send({ error: '命令不能为空' });
 
-    const res = await ops.runOpsCommand(host, command);
+    const rawTimeout = typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs) ? body.timeoutMs : 30000;
+    const timeoutMs = Math.min(Math.max(Math.round(rawTimeout), 1000), 180000);
+    const res = await ops.runOpsCommand(host, command, timeoutMs);
     return res;
   });
 
@@ -416,6 +428,10 @@ export async function createTailDeckServer(options: {
           localPath: createdPath,
           projectSlug: path.basename(createdPath),
           withGit: body.withGit ?? configManager.get().defaultWithGit,
+          extraIgnores: configManager.get().syncIgnores,
+          onProgress: (_session, allSessions) => {
+            broadcast({ type: 'sync_updated', sessions: allSessions });
+          },
         });
       }
     }
@@ -515,6 +531,10 @@ export async function createTailDeckServer(options: {
           projectSlug: project.name,
           worktreeSlug: wt.slug,
           withGit: body.withGit ?? false,
+          extraIgnores: configManager.get().syncIgnores,
+          onProgress: (_session, allSessions) => {
+            broadcast({ type: 'sync_updated', sessions: allSessions });
+          },
         });
         broadcast({ type: 'sync_updated', sessions: await mutagen.listSessions() });
       }
@@ -602,6 +622,10 @@ export async function createTailDeckServer(options: {
       projectSlug: project.name,
       worktreeSlug: body.worktreeSlug,
       withGit: body.withGit ?? configManager.get().defaultWithGit,
+      extraIgnores: configManager.get().syncIgnores,
+      onProgress: (_session, allSessions) => {
+        broadcast({ type: 'sync_updated', sessions: allSessions });
+      },
     });
     invalidateProjectCache();
     const sessions = await mutagen.listSessions();
@@ -1193,7 +1217,7 @@ export async function createTailDeckServer(options: {
   });
 
   // Serve compiled Web UI if present
-  const webDist = options.webDistDir || path.resolve(new URL('../../web/dist', import.meta.url).pathname);
+  const webDist = options.webDistDir || path.resolve(fileURLToPath(new URL('../../web/dist', import.meta.url)));
   if (fs.existsSync(webDist)) {
     await app.register(fastifyStatic, {
       root: webDist,

@@ -1,9 +1,10 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { HostConfig, SyncSessionInfo } from '@taildeck/shared';
 import { buildRemoteDevPath, sanitizeSlug } from '@taildeck/shared';
 import { checkDirectoryWritable, discoverBinaries, execBin, shQuote } from '../platform/env.js';
 
-const DEFAULT_IGNORES = [
+export const DEFAULT_IGNORES = [
   '.DS_Store',
   '._*',
   'Thumbs.db',
@@ -24,7 +25,34 @@ const DEFAULT_IGNORES = [
   '*.mov',
   '*.zip',
   '*.tar.gz',
+  '*.sqlite-wal',
+  '*.sqlite-shm',
+  '*.db-wal',
+  '*.db-shm',
 ];
+
+export function loadProjectIgnores(localPath: string, extraIgnores: string[] = []): string[] {
+  const patterns: string[] = [...DEFAULT_IGNORES];
+  const ignoreFile = path.join(path.resolve(localPath), '.taildeckignore');
+  if (fs.existsSync(ignoreFile)) {
+    try {
+      const lines = fs.readFileSync(ignoreFile, 'utf8').split(/\r?\n/);
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) continue;
+        patterns.push(line);
+      }
+    } catch {
+      // Ignore unreadable .taildeckignore and keep defaults
+    }
+  }
+  for (const raw of extraIgnores) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    patterns.push(line);
+  }
+  return Array.from(new Set(patterns));
+}
 
 export function makeSyncSessionName(hostAlias: string, workstationId: string, dirSlug: string): string {
   return sanitizeSlug(`td-${hostAlias}-${workstationId}-${dirSlug}`).slice(0, 60);
@@ -52,15 +80,53 @@ export function parseMutagenListOutput(raw: string): SyncSessionInfo[] {
     let betaConnected = false;
     let alphaFiles = 0;
     let betaFiles = 0;
+    let progressPct: number | undefined;
+    let stagingFilesDone: number | undefined;
+    let stagingFilesTotal: number | undefined;
+    let stagingBytesDone: string | undefined;
+    let stagingBytesTotal: string | undefined;
+    let stagingProgressRaw: string | undefined;
+    let currentFile: string | undefined;
     let conflicts = 0;
     const problems: string[] = [];
     const labels: Record<string, string> = {};
+
+    const parseProgressLine = (trimmedLine: string): boolean => {
+      if (trimmedLine.startsWith('Staging progress:')) {
+        const rawProgress = trimmedLine.slice('Staging progress:'.length).trim();
+        stagingProgressRaw = rawProgress;
+        const filesMatch = rawProgress.match(/(\d+)\s*\/\s*(\d+)/);
+        if (filesMatch) {
+          stagingFilesDone = Number(filesMatch[1]);
+          stagingFilesTotal = Number(filesMatch[2]);
+        }
+        const bytesMatch = rawProgress.match(/-\s*([0-9.]+\s*[KMGTP]?i?B)\s*\/\s*([0-9.]+\s*[KMGTP]?i?B)/i);
+        if (bytesMatch) {
+          stagingBytesDone = bytesMatch[1].trim();
+          stagingBytesTotal = bytesMatch[2].trim();
+        }
+        const pctMatch = rawProgress.match(/(\d+(?:\.\d+)?)%/);
+        if (pctMatch) {
+          progressPct = Number(pctMatch[1]);
+        }
+        return true;
+      }
+      if (trimmedLine.startsWith('Current file:')) {
+        currentFile = trimmedLine.slice('Current file:'.length).trim() || undefined;
+        return true;
+      }
+      return false;
+    };
 
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
 
       if (!line.startsWith('\t') && !line.startsWith(' ')) {
+        if (parseProgressLine(trimmed)) {
+          section = 'root';
+          continue;
+        }
         if (trimmed.startsWith('Name:')) {
           name = trimmed.slice('Name:'.length).trim();
           section = 'root';
@@ -91,6 +157,10 @@ export function parseMutagenListOutput(raw: string): SyncSessionInfo[] {
 
       if (trimmed.startsWith('Ignore VCS mode:')) {
         withGit = trimmed.toLowerCase().includes('propagate');
+        continue;
+      }
+
+      if (section !== 'labels' && section !== 'problems' && parseProgressLine(trimmed)) {
         continue;
       }
 
@@ -142,6 +212,13 @@ export function parseMutagenListOutput(raw: string): SyncSessionInfo[] {
       withGit,
       alphaFiles,
       betaFiles,
+      progressPct,
+      stagingFilesDone,
+      stagingFilesTotal,
+      stagingBytesDone,
+      stagingBytesTotal,
+      stagingProgressRaw,
+      currentFile,
       worktreeSlug: labels.wt || undefined,
     });
   }
@@ -220,6 +297,11 @@ export class MutagenManager {
     projectSlug: string;
     worktreeSlug?: string;
     withGit?: boolean;
+    extraIgnores?: string[];
+    initialSyncTimeoutMs?: number;
+    flushTimeoutMs?: number;
+    onProgress?: (session: SyncSessionInfo, allSessions: SyncSessionInfo[]) => void;
+    isAborted?: () => boolean;
   }): Promise<SyncSessionInfo> {
     const resolvedLocal = path.resolve(input.localPath);
     const writeCheck = checkDirectoryWritable(resolvedLocal);
@@ -243,9 +325,16 @@ export class MutagenManager {
       if (existing.paused) {
         await this.resumeSync(existing.name);
       }
-      await this.flushSync(existing.name);
-      const updated = (await this.listSessions()).find((s) => s.identifier === existing.identifier);
-      return updated || existing;
+      if (existing.status === 'Watching for changes') {
+        await this.flushSync(existing.name, { timeoutMs: input.flushTimeoutMs ?? 120_000 });
+        const updated = (await this.listSessions(true)).find((s) => s.identifier === existing.identifier);
+        return updated || existing;
+      }
+      return this.waitForInitialSync(existing.name, {
+        timeoutMs: input.initialSyncTimeoutMs ?? 600_000,
+        onProgress: input.onProgress,
+        isAborted: input.isAborted,
+      });
     }
 
     await this.ensureDaemon();
@@ -295,7 +384,8 @@ export class MutagenManager {
       args.push('--ignore-vcs');
     }
 
-    for (const pattern of DEFAULT_IGNORES) {
+    const ignores = loadProjectIgnores(resolvedLocal, input.extraIgnores);
+    for (const pattern of ignores) {
       args.push('--ignore', pattern);
     }
 
@@ -307,19 +397,57 @@ export class MutagenManager {
     }
 
     this.invalidateCache();
-    await this.flushSync(sessionName);
-    const sessions = await this.listSessions(true);
-    const created = sessions.find((s) => s.name === sessionName);
-    if (!created) {
-      throw new Error(`同步会话 ${sessionName} 已创建但未出现在列表中`);
-    }
-    return created;
+    return this.waitForInitialSync(sessionName, {
+      timeoutMs: input.initialSyncTimeoutMs ?? 600_000,
+      onProgress: input.onProgress,
+      isAborted: input.isAborted,
+    });
   }
 
-  async flushSync(name?: string): Promise<void> {
+  async waitForInitialSync(
+    name: string,
+    options: {
+      timeoutMs?: number;
+      pollIntervalMs?: number;
+      onProgress?: (session: SyncSessionInfo, allSessions: SyncSessionInfo[]) => void;
+      isAborted?: () => boolean;
+    } = {}
+  ): Promise<SyncSessionInfo> {
+    const timeoutMs = options.timeoutMs ?? 600_000;
+    const pollIntervalMs = options.pollIntervalMs ?? 1500;
+    const deadline = Date.now() + timeoutMs;
+
+    while (true) {
+      if (options.isAborted?.()) {
+        throw new Error('同步已取消');
+      }
+      const sessions = await this.listSessions(true);
+      const current = sessions.find((s) => s.name === name || s.identifier === name);
+      if (current) {
+        options.onProgress?.(current, sessions);
+        if (current.status === 'Watching for changes') {
+          return current;
+        }
+        if (/halted|error/i.test(current.status)) {
+          const detail = current.problems.length > 0 ? `: ${current.problems.join('; ')}` : '';
+          throw new Error(`Mutagen 同步异常 (${current.status})${detail}`);
+        }
+      }
+      if (Date.now() >= deadline) {
+        const lastInfo = current?.stagingProgressRaw || current?.status || 'unknown';
+        throw new Error(
+          `Mutagen 首次同步在 ${Math.round(timeoutMs / 1000)}s 内未完成（当前状态：${lastInfo}），后台仍在继续同步，请稍后重试或配置 .taildeckignore 排除大文件。`
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+  }
+
+  async flushSync(name?: string, options: { timeoutMs?: number } = {}): Promise<void> {
     const mutagen = this.getMutagenBin();
     const args = name ? ['sync', 'flush', name] : ['sync', 'flush', '--all'];
-    const res = await execBin(mutagen, args, { timeoutMs: 30000 });
+    const timeoutMs = options.timeoutMs ?? 120_000;
+    const res = await execBin(mutagen, args, { timeoutMs });
     this.invalidateCache();
     if (res.code !== 0) {
       throw new Error(`Mutagen flush 失败: ${res.stderr || res.stdout}`);

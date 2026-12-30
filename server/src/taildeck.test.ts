@@ -3,8 +3,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { buildRemoteDevPath, parseAgentMention, sanitizeSlug } from '@taildeck/shared';
-import { AGENT_HARNESS_CATALOG, extractSemver, isNewerSemver } from './agents/catalog.js';
+import {
+  buildRemoteDevPath,
+  buildRemoteGitNativePath,
+  parseAgentMention,
+  sanitizeSlug,
+} from '@taildeck/shared';
+import { AGENT_HARNESS_CATALOG, AgentHarnessManager, extractSemver, isNewerSemver } from './agents/catalog.js';
+import {
+  buildClaudeRemoteCommand,
+  buildCodexRemoteCommand,
+  buildRemoteWalBootstrap,
+  formatPermissionDenialsSummary,
+  quoteRemotePath,
+} from './agents/dispatcher.js';
 import { assessToolRisk } from './agents/riskPolicy.js';
 import { TailDeckStore } from './db/store.js';
 import { GitEngine, parseUnifiedDiff } from './git/gitEngine.js';
@@ -13,7 +25,13 @@ import { ConfigManager } from './platform/config.js';
 import { execBin } from './platform/env.js';
 import { resolveSshConfig } from './platform/sshConfig.js';
 import { createTailDeckServer } from './server.js';
-import { makeSyncSessionName, parseMutagenListOutput } from './sync/mutagen.js';
+import { GitNativeSyncManager } from './sync/gitNative.js';
+import {
+  DEFAULT_IGNORES,
+  loadProjectIgnores,
+  makeSyncSessionName,
+  parseMutagenListOutput,
+} from './sync/mutagen.js';
 
 describe('shared helpers', () => {
   it('sanitizes slugs and builds workstation-scoped remote paths', () => {
@@ -21,6 +39,14 @@ describe('shared helpers', () => {
     assert.equal(
       buildRemoteDevPath('~/dev-tmp/', 'My-Workstation', 'TailDeck App'),
       '~/dev-tmp/my-workstation/taildeck-app'
+    );
+    assert.equal(
+      buildRemoteGitNativePath('~/dev-tmp/', 'My-Workstation', 'TailDeck App'),
+      '~/dev-tmp-git/my-workstation/taildeck-app'
+    );
+    assert.equal(
+      buildRemoteGitNativePath('~', 'ws', 'app'),
+      '~/taildeck-git/ws/app'
     );
   });
 
@@ -110,6 +136,67 @@ describe('v0.2 risk policy, catalog semver, and port extraction', () => {
     });
     assert.equal(secretRead.level, 'high');
     assert.equal(secretRead.autoApproveAllowed, false);
+
+    // P1-4: read-only shell command chaining / redirection / flag bypasses must NOT downgrade to low
+    const pureLs = assessToolRisk({
+      toolName: 'Bash',
+      toolInput: { command: 'ls -la src' },
+      hostRole: 'dev',
+      policy: 'host-approve',
+    });
+    assert.equal(pureLs.level, 'low');
+    assert.equal(pureLs.autoApproveAllowed, true);
+
+    for (const bypassCmd of [
+      'ls && echo hacked > app.ts',
+      'cat foo | python3 evil.py',
+      'ls; touch pwned',
+      'git status $(whoami)',
+      'find . -exec rm {} \\;',
+      'find . -delete',
+      'git branch -D main',
+      'rg --pre evil foo',
+      'ls\necho pwned',
+    ]) {
+      const res = assessToolRisk({
+        toolName: 'Bash',
+        toolInput: { command: bypassCmd },
+        hostRole: 'dev',
+        policy: 'host-approve',
+      });
+      assert.notEqual(res.level, 'low', `Expected ${bypassCmd} to NOT be low risk`);
+      assert.equal(res.autoApproveAllowed, false, `Expected ${bypassCmd} to NOT auto-approve`);
+    }
+
+    // P1-4: workspaceRoot normalized boundary check (traversal & sibling prefix)
+    const escapeTraversal = assessToolRisk({
+      toolName: 'Read',
+      toolInput: { file_path: '/srv/work/../etc/passwd' },
+      hostRole: 'dev',
+      policy: 'host-approve',
+      workspaceRoot: '/srv/work',
+    });
+    assert.equal(escapeTraversal.level, 'high');
+    assert.equal(escapeTraversal.autoApproveAllowed, false);
+
+    const escapeSibling = assessToolRisk({
+      toolName: 'Read',
+      toolInput: { file_path: '/srv/work-other/secret.txt' },
+      hostRole: 'dev',
+      policy: 'host-approve',
+      workspaceRoot: '/srv/work',
+    });
+    assert.equal(escapeSibling.level, 'high');
+
+    const insideWorkspace = assessToolRisk({
+      toolName: 'Read',
+      toolInput: { file_path: '/srv/work/src/index.ts' },
+      hostRole: 'dev',
+      policy: 'host-approve',
+      workspaceRoot: '/srv/work',
+    });
+    assert.equal(insideWorkspace.level, 'low');
+    assert.equal(insideWorkspace.autoApproveAllowed, true);
   });
 
   it('extracts semver versions and detects upgrades cleanly', () => {
@@ -208,6 +295,258 @@ Status: Watching for changes
     assert.equal(list[0].alphaFiles, 18);
     assert.equal(list[0].worktreeSlug, 'feat-ui');
     assert.equal(makeSyncSessionName('dev', 'winbox', 'MyProj'), 'td-dev-winbox-myproj');
+  });
+
+  it('parses Staging progress and Current file from mutagen output', () => {
+    const staging = `
+--------------------------------------------------------------------------------
+Name: td-phoenix-mac-job
+Identifier: sync_xyz789
+Labels:
+	host: oracle-phoenix
+Alpha:
+	URL: /Users/dev/Job application
+	Connected: Yes
+	Synchronizable contents:
+		7600 directories
+		13262 files (720 MB)
+Beta:
+	URL: phoenix:~/dev-tmp/mac/job
+	Connected: Yes
+Status: Staging files on beta
+Staging progress: 2970/13262 - 172 MB/720 MB - 24%
+Current file: hk-job-search/private/report.pdf
+--------------------------------------------------------------------------------
+`;
+    const list = parseMutagenListOutput(staging);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].status, 'Staging files on beta');
+    assert.equal(list[0].stagingFilesDone, 2970);
+    assert.equal(list[0].stagingFilesTotal, 13262);
+    assert.equal(list[0].stagingBytesDone, '172 MB');
+    assert.equal(list[0].stagingBytesTotal, '720 MB');
+    assert.equal(list[0].progressPct, 24);
+    assert.equal(list[0].currentFile, 'hk-job-search/private/report.pdf');
+  });
+
+  it('ignores SQLite WAL/SHM by default and loads .taildeckignore', () => {
+    assert.ok(DEFAULT_IGNORES.includes('*.sqlite-wal'));
+    assert.ok(DEFAULT_IGNORES.includes('*.sqlite-shm'));
+    assert.ok(DEFAULT_IGNORES.includes('*.db-wal'));
+    assert.ok(DEFAULT_IGNORES.includes('*.db-shm'));
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-ign-'));
+    try {
+      fs.writeFileSync(
+        path.join(tmp, '.taildeckignore'),
+        '# comment line\n\narchive/\n*.sqlite\n*.sqlite-wal\n',
+        'utf8'
+      );
+      const merged = loadProjectIgnores(tmp, ['tmp-cache', 'archive/']);
+      assert.ok(merged.includes('archive/'));
+      assert.ok(merged.includes('*.sqlite'));
+      assert.ok(merged.includes('tmp-cache'));
+      assert.equal(merged.filter((p) => p === 'archive/').length, 1);
+      assert.equal(merged.filter((p) => p === '*.sqlite-wal').length, 1);
+      assert.ok(!merged.some((p) => p.startsWith('#')));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('P0/P1/P2 regressions', () => {
+  it('P0-1: remote WAL bootstrap falls back across writable directories and emits marker', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-wal-'));
+    try {
+      const fakeHome = path.join(tmp, 'home');
+      const blockedState = path.join(fakeHome, '.local', 'state');
+      fs.mkdirSync(blockedState, { recursive: true });
+      fs.chmodSync(blockedState, 0o555);
+      fs.mkdirSync(path.join(fakeHome, 'dev-tmp'), { recursive: true });
+
+      const script = buildRemoteWalBootstrap('th_test123');
+      const res = await execBin('bash', ['-c', script], {
+        env: { HOME: fakeHome, XDG_STATE_HOME: blockedState },
+      });
+      // Restore perms before cleanup check
+      fs.chmodSync(blockedState, 0o755);
+
+      if (process.getuid?.() !== 0) {
+        assert.equal(res.code, 0, res.stderr);
+        assert.match(res.stderr, /__TAILDECK_WAL__:/);
+        assert.ok(
+          res.stderr.includes(path.join(fakeHome, '.taildeck', 'runs', 'th_test123.jsonl')),
+          `Unexpected WAL path stderr: ${res.stderr}`
+        );
+      }
+
+      // Preferred remoteStateRoot is attempted first
+      const customRoot = path.join(tmp, 'custom-state');
+      const script2 = buildRemoteWalBootstrap('th_custom', customRoot);
+      const res2 = await execBin('bash', ['-c', script2], {
+        env: { HOME: fakeHome, XDG_STATE_HOME: customRoot },
+      });
+      assert.equal(res2.code, 0, res2.stderr);
+      assert.ok(res2.stderr.includes(path.join(customRoot, 'runs', 'th_custom.jsonl')));
+
+      assert.equal(quoteRemotePath('$HOME/.taildeck/runs/a.jsonl'), '"$HOME/.taildeck/runs/a.jsonl"');
+      assert.equal(quoteRemotePath("/tmp/my dir/a'b.jsonl"), `'/tmp/my dir/a'\\''b.jsonl'`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('P0-2: buildCodexRemoteCommand omits -s workspace-write on resume across policies', () => {
+    for (const policy of ['default', 'acceptEdits', 'bypass'] as const) {
+      const first = buildCodexRemoteCommand({
+        remoteDir: '~/dev-tmp/mac/proj',
+        prompt: 'hello',
+        resumeId: null,
+        policy,
+        threadId: 'th_1',
+      });
+      const resumed = buildCodexRemoteCommand({
+        remoteDir: '~/dev-tmp/mac/proj',
+        prompt: 'follow up',
+        resumeId: '01a2c66b-63b5-7c80-ae49-e8434fe25d2c',
+        policy,
+        threadId: 'th_1',
+      });
+
+      assert.match(first, /codex exec -C ~\/dev-tmp\/mac\/proj/);
+      assert.match(resumed, /codex exec resume /);
+      assert.ok(!resumed.includes(' -s workspace-write'), `resume should not pass -s for policy=${policy}: ${resumed}`);
+      if (policy === 'bypass') {
+        assert.match(first, /--dangerously-bypass-approvals-and-sandbox/);
+        assert.match(resumed, /--dangerously-bypass-approvals-and-sandbox/);
+      } else if (policy === 'acceptEdits') {
+        assert.match(first, /-s workspace-write/);
+        assert.match(first, /approval_policy="never"/);
+        assert.match(resumed, /approval_policy="never"/);
+      } else {
+        assert.match(first, /-s workspace-write/);
+        assert.match(first, /--approvals-reviewer auto-review/);
+        assert.match(resumed, /--approvals-reviewer auto-review/);
+      }
+    }
+
+    const claudeCmd = buildClaudeRemoteCommand({
+      remoteDir: '~/dev-tmp/mac/proj',
+      prompt: 'hi',
+      resumeId: 'sid-123',
+      policy: 'acceptEdits',
+      threadId: 'th_c1',
+    });
+    assert.match(claudeCmd, /__TAILDECK_WAL__/);
+    assert.match(claudeCmd, /__TAILDECK_CWD__/);
+    assert.match(claudeCmd, /--resume/);
+    assert.match(claudeCmd, /--permission-mode acceptEdits/);
+  });
+
+  it('P0-3: GitNativeSyncManager isolates remote dir and refuses active Mutagen collision', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-gn-'));
+    try {
+      const host = {
+        id: 'oracle-phoenix',
+        label: 'Phoenix',
+        alias: 'phoenix',
+        sshHost: 'phoenix',
+        user: 'harvey',
+        role: 'dev' as const,
+        remoteDevRoot: '~/dev-tmp',
+        defaultEngine: 'claude' as const,
+        rexEnabled: true,
+        opsCommands: [],
+      };
+      const gn = new GitNativeSyncManager(async (localPath, hostId) => ({
+        name: 'td-active',
+        identifier: 'sync_1',
+        hostId,
+        localPath,
+        remotePath: 'phoenix:~/dev-tmp/mac/proj',
+        status: 'Watching for changes',
+        connected: true,
+        paused: false,
+        conflicts: 0,
+        problems: [],
+        withGit: false,
+        alphaFiles: 10,
+        betaFiles: 10,
+      }));
+      assert.equal(gn.resolveRemoteDir(host, 'mac', 'proj'), '~/dev-tmp-git/mac/proj');
+      await assert.rejects(
+        () => gn.pushSnapshot({ localPath: tmp, host, workstationId: 'mac', projectSlug: 'proj' }),
+        (err: unknown) =>
+          err instanceof Error &&
+          /活跃 Mutagen 会话/.test(err.message) &&
+          (err as { statusCode?: number }).statusCode === 409
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('P1-3: formatPermissionDenialsSummary surfaces denied tools and policy switch hints', () => {
+    const text = formatPermissionDenialsSummary(
+      [
+        { tool_name: 'Bash', tool_input: { command: 'python3 verify.py' } },
+        { tool_name: 'Bash', tool_input: { command: 'claude --version' } },
+        { tool_name: 'WebSearch', tool_input: { query: 'acme funding' } },
+      ],
+      'acceptEdits'
+    );
+    assert.match(text, /3 次工具调用被拒绝/);
+    assert.match(text, /Bash×2/);
+    assert.match(text, /WebSearch×1/);
+    assert.match(text, /host-approve/);
+    assert.match(text, /bypass/);
+  });
+
+  it('P2-1: local tool scanner never reports authConfigured=true for uninstalled tools', async () => {
+    const mgr = new AgentHarnessManager();
+    const res = await mgr.scanLocal(false);
+    for (const tool of res.tools) {
+      if (!tool.installed) {
+        assert.notEqual(tool.authConfigured, true, `Uninstalled tool ${tool.item.id} reported authConfigured=true`);
+      }
+    }
+  });
+
+  it('P2-2: deletes orphan checkpoint refs and DB rows cleanly', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-cp-del-'));
+    const dbPath = path.join(tmp, 'td.sqlite');
+    try {
+      const gitEngine = new GitEngine();
+      await execBin('git', ['init'], { cwd: tmp });
+      await execBin('git', ['config', 'user.name', 'Test'], { cwd: tmp });
+      await execBin('git', ['config', 'user.email', 'test@local'], { cwd: tmp });
+      fs.writeFileSync(path.join(tmp, 'a.txt'), 'hi\n', 'utf8');
+      await execBin('git', ['add', '-A'], { cwd: tmp });
+      await execBin('git', ['commit', '-m', 'init'], { cwd: tmp });
+
+      const snap = await gitEngine.createCheckpointSnapshot(tmp, 'orphan');
+      assert.ok(snap);
+      const store = new TailDeckStore(dbPath);
+      const cp = store.addCheckpoint({
+        threadId: 'th_1',
+        projectId: 'p_1',
+        projectPath: tmp,
+        label: 'orphan',
+        gitRef: snap.gitRef,
+        commitSha: snap.commitSha,
+        branch: snap.branch,
+        dirtyCount: snap.dirtyCount,
+      });
+      await gitEngine.deleteCheckpointRef(tmp, snap.gitRef);
+      store.deleteCheckpoint(cp.id);
+      assert.equal(store.getCheckpoint(cp.id), null);
+      const refCheck = await execBin('git', ['show-ref', snap.gitRef], { cwd: tmp });
+      assert.notEqual(refCheck.code, 0);
+      store.close();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 

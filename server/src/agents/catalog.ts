@@ -368,12 +368,36 @@ export class AgentHarnessManager {
   async scanLocal(checkUpdates = false): Promise<MachineToolScanResult> {
     const scannedAt = new Date().toISOString();
     const home = os.homedir();
-    const authDirs: Record<string, string> = {
-      claude: path.join(home, '.claude'),
-      codex: path.join(home, '.codex'),
-      gemini: path.join(home, '.gemini'),
-      opencode: path.join(home, '.config', 'opencode'),
-      gh: path.join(home, '.config', 'gh'),
+    const hasNonEmptyFile = (p: string) => {
+      try {
+        return fs.statSync(p).size > 0;
+      } catch {
+        return false;
+      }
+    };
+    const fileContains = (p: string, re: RegExp) => {
+      try {
+        return re.test(fs.readFileSync(p, 'utf8'));
+      } catch {
+        return false;
+      }
+    };
+    const localAuthChecks: Record<string, () => boolean> = {
+      claude: () =>
+        hasNonEmptyFile(path.join(home, '.claude', '.credentials.json')) ||
+        hasNonEmptyFile(path.join(home, '.claude', 'credentials.json')) ||
+        Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN) ||
+        fileContains(path.join(home, '.claude', 'settings.json'), /ANTHROPIC_(API_KEY|AUTH_TOKEN)/) ||
+        fileContains(path.join(home, '.claude.json'), /oauthAccount/),
+      codex: () => hasNonEmptyFile(path.join(home, '.codex', 'auth.json')) || Boolean(process.env.OPENAI_API_KEY),
+      gemini: () =>
+        hasNonEmptyFile(path.join(home, '.gemini', 'oauth_creds.json')) ||
+        hasNonEmptyFile(path.join(home, '.gemini', 'google_accounts.json')) ||
+        Boolean(process.env.GEMINI_API_KEY),
+      opencode: () =>
+        hasNonEmptyFile(path.join(home, '.local', 'share', 'opencode', 'auth.json')) ||
+        hasNonEmptyFile(path.join(home, '.config', 'opencode', 'auth.json')),
+      gh: () => hasNonEmptyFile(path.join(home, '.config', 'gh', 'hosts.yml')),
     };
 
     const latestMap = new Map<string, string | null>();
@@ -405,14 +429,15 @@ export class AgentHarnessManager {
           installedVersion = extractSemver(`${res.stdout}\n${res.stderr}`);
         }
         const latestVersion = latestMap.get(item.id) || undefined;
+        const installed = Boolean(binPath);
         return {
           item,
-          installed: Boolean(binPath),
+          installed,
           binaryPath: binPath || undefined,
           installedVersion,
           latestVersion,
           updateAvailable: isNewerSemver(installedVersion, latestVersion),
-          authConfigured: authDirs[item.id] ? fs.existsSync(authDirs[item.id]) : undefined,
+          authConfigured: installed && localAuthChecks[item.id] ? localAuthChecks[item.id]() : undefined,
         };
       })
     );
@@ -459,18 +484,18 @@ export class AgentHarnessManager {
       const vFlag = item.id === 'tmux' ? '-V' : item.id === 'mutagen' || item.id === 'rex' ? 'version' : '--version';
       const authCheck =
         item.id === 'claude'
-          ? '[ -d "$HOME/.claude" ] && echo 1 || echo 0'
+          ? '([ -s "$HOME/.claude/.credentials.json" ] || [ -s "$HOME/.claude/credentials.json" ] || [ -n "$ANTHROPIC_API_KEY" ] || [ -n "$ANTHROPIC_AUTH_TOKEN" ] || grep -qE "ANTHROPIC_(API_KEY|AUTH_TOKEN)|oauthAccount" "$HOME/.claude/settings.json" "$HOME/.claude.json" 2>/dev/null) && echo 1 || echo 0'
           : item.id === 'codex'
-            ? '[ -d "$HOME/.codex" ] && echo 1 || echo 0'
+            ? '([ -s "$HOME/.codex/auth.json" ] || [ -n "$OPENAI_API_KEY" ]) && echo 1 || echo 0'
             : item.id === 'gemini'
-              ? '[ -d "$HOME/.gemini" ] && echo 1 || echo 0'
+              ? '([ -s "$HOME/.gemini/oauth_creds.json" ] || [ -s "$HOME/.gemini/google_accounts.json" ] || [ -n "$GEMINI_API_KEY" ]) && echo 1 || echo 0'
               : item.id === 'opencode'
-                ? '[ -d "$HOME/.config/opencode" ] && echo 1 || echo 0'
+                ? '([ -s "$HOME/.local/share/opencode/auth.json" ] || [ -s "$HOME/.config/opencode/auth.json" ]) && echo 1 || echo 0'
                 : item.id === 'gh'
-                  ? '[ -d "$HOME/.config/gh" ] && echo 1 || echo 0'
+                  ? '[ -s "$HOME/.config/gh/hosts.yml" ] && echo 1 || echo 0'
                   : 'echo ""';
       probeLines.push(
-        `p=$(command -v ${item.binary} 2>/dev/null || true); v=""; if [ -n "$p" ]; then v=$("$p" ${vFlag} 2>&1 | head -n 2 | tr "\\n" " "); fi; a=$(${authCheck}); printf "TOOL\\t${item.id}\\t%s\\t%s\\t%s\\n" "$p" "$v" "$a"`
+        `p=$(command -v ${item.binary} 2>/dev/null || true); v=""; a=""; if [ -n "$p" ]; then v=$("$p" ${vFlag} 2>&1 | head -n 2 | tr "\\n" " "); a=$(${authCheck}); fi; printf "TOOL\\t${item.id}\\t%s\\t%s\\t%s\\n" "$p" "$v" "$a"`
       );
     }
 
@@ -523,7 +548,7 @@ export class AgentHarnessManager {
         installedVersion,
         latestVersion,
         updateAvailable: isNewerSemver(installedVersion, latestVersion),
-        authConfigured: hit?.auth === '1' ? true : hit?.auth === '0' ? false : undefined,
+        authConfigured: installed ? (hit?.auth === '1' ? true : hit?.auth === '0' ? false : undefined) : undefined,
       };
     });
 

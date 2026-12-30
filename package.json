@@ -1,6 +1,6 @@
 {
   "name": "taildeck",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Cross-platform local-first remote agent workbench over Tailscale, Mutagen, Rex, Claude Code, and Codex",
   "type": "module",

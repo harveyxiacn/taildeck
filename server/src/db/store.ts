@@ -554,6 +554,10 @@ export class TailDeckStore {
     };
   }
 
+  deleteCheckpoint(id: string): void {
+    this.db.prepare('DELETE FROM checkpoints WHERE id = ?').run(id);
+  }
+
   // --- Usage Analytics ---
   addUsageRecord(input: Omit<UsageRecord, 'id' | 'createdAt'>): UsageRecord {
     const id = `use_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;

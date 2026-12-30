@@ -154,10 +154,11 @@ export class HostOpsManager {
 
   async runOpsCommand(host: HostConfig, command: string, timeoutMs = 30000): Promise<{ code: number | null; stdout: string; stderr: string }> {
     const ssh = this.getSshBin();
+    const clampedTimeout = Number.isFinite(timeoutMs) ? Math.min(Math.max(Math.round(timeoutMs), 1000), 180000) : 30000;
     return execBin(
       ssh,
       ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host.sshHost, command],
-      { timeoutMs }
+      { timeoutMs: clampedTimeout }
     );
   }
 }
