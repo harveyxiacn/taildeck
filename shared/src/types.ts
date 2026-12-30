@@ -416,6 +416,13 @@ export interface PlatformInfo {
   };
 }
 
+export interface ThemePreference {
+  id: string;
+  accentOverride?: string;
+  radiusOverride?: 'theme' | 'sharp' | 'medium' | 'pill';
+  terminalFontSize?: number;
+}
+
 export interface TailDeckConfig {
   port: number;
   bindTailscale: boolean;
@@ -426,6 +433,7 @@ export interface TailDeckConfig {
   hosts: HostConfig[];
   notifyOnComplete: boolean;
   defaultWithGit: boolean;
+  theme?: ThemePreference;
 }
 
 export interface SearchHit {

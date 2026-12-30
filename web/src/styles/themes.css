@@ -1,0 +1,434 @@
+/* ============================================================================
+ * TailDeck Multi-Theme & Material Design-Language Engine
+ * Supports 13 curated themes across Default, Skeuomorphic, Flat, iOS/macOS,
+ * Android Material You (M3), and Big-Tech Pro developer tools.
+ * Unlayered rules cleanly override Tailwind CSS v4 @layer utilities.
+ * ============================================================================ */
+
+:root {
+  --td-bg-base: #0b0f17;
+  --td-bg-sidebar: #0d121c;
+  --td-bg-header: #0e1420;
+  --td-bg-surface: #101725;
+  --td-bg-elevated: #111827;
+  --td-bg-code: #090d15;
+  --td-bg-terminal: #080c14;
+  --td-text-strong: #ffffff;
+  --td-scrollbar: #293548;
+  --td-accent: #38bdf8;
+  --td-accent-solid: #0284c7;
+  --td-focus-ring: rgba(56, 189, 248, 0.35);
+  --td-subtle-border: rgba(255, 255, 255, 0.08);
+  --td-subtle-fill: rgba(255, 255, 255, 0.04);
+  --td-glass-rim: rgba(255, 255, 255, 0.16);
+}
+
+/* Smooth transitions when switching themes */
+html,
+body,
+header,
+aside,
+main,
+section,
+nav {
+  transition: background-color 180ms ease, border-color 180ms ease, color 150ms ease;
+}
+
+body {
+  background-color: var(--td-bg-base);
+  color: var(--color-slate-100);
+}
+
+* {
+  scrollbar-color: var(--td-scrollbar) transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--td-scrollbar);
+}
+
+/* ----------------------------------------------------------------------------
+ * 1. Map TailDeck's semantic dark surface utilities to dynamic theme tokens
+ * ---------------------------------------------------------------------------- */
+[data-theme] .bg-\[\#0b0f17\] {
+  background-color: var(--td-bg-base);
+}
+
+[data-theme] .bg-\[\#0d121c\],
+[data-theme] .bg-\[\#0d121d\] {
+  background-color: var(--td-bg-sidebar);
+}
+
+[data-theme] .bg-\[\#0e1420\],
+[data-theme] .bg-\[\#0e1524\] {
+  background-color: var(--td-bg-header);
+}
+
+[data-theme] .bg-\[\#101725\],
+[data-theme] .bg-\[\#0f1624\] {
+  background-color: var(--td-bg-surface);
+}
+
+[data-theme] .bg-\[\#111827\],
+[data-theme] .bg-\[\#111827\]\/70 {
+  background-color: var(--td-bg-elevated);
+}
+
+[data-theme] .bg-\[\#090d15\],
+[data-theme] .bg-\[\#0a0e16\],
+[data-theme] .bg-\[\#0b101b\] {
+  background-color: var(--td-bg-code);
+}
+
+[data-theme] .bg-\[\#080c14\] {
+  background-color: var(--td-bg-terminal);
+}
+
+/* Keep focus ring aligned with theme accent */
+[data-theme] input:focus,
+[data-theme] textarea:focus,
+[data-theme] select:focus {
+  box-shadow: 0 0 0 2px var(--td-focus-ring);
+}
+
+/* ----------------------------------------------------------------------------
+ * 2. Light Mode Readability & Contrast Harmonization
+ * ---------------------------------------------------------------------------- */
+[data-theme-mode="light"] .text-white:not([class*="bg-sky-600"]):not([class*="bg-sky-500"]):not([class*="bg-emerald-600"]):not([class*="bg-rose-600"]):not([class*="bg-violet-600"]):not([class*="bg-indigo-600"]):not([class*="bg-amber-600"]):not([class*="bg-amber-500"]):not([class*="from-sky-"]):not([class*="td-keep-white"]) {
+  color: var(--td-text-strong);
+}
+
+[data-theme-mode="light"] .hover\:text-white:hover:not([class*="hover:bg-sky-"]):not([class*="hover:bg-emerald-"]):not([class*="hover:bg-rose-"]):not([class*="hover:bg-violet-"]):not([class*="hover:bg-indigo-"]) {
+  color: var(--td-text-strong);
+}
+
+/* Markdown & subtle glass dividers on light surfaces */
+[data-theme-mode="light"] .border-white\/10,
+[data-theme-mode="light"] .border-white\/5,
+[data-theme-mode="light"] .border-white\/\[0\.06\] {
+  border-color: var(--td-subtle-border);
+}
+
+[data-theme-mode="light"] .bg-white\/\[0\.03\],
+[data-theme-mode="light"] .bg-white\/\[0\.04\],
+[data-theme-mode="light"] .bg-white\/\[0\.07\],
+[data-theme-mode="light"] .even\:bg-white\/\[0\.015\]:nth-child(even) {
+  background-color: var(--td-subtle-fill);
+}
+
+/* Soft modal backdrop on light themes */
+[data-theme-mode="light"] .bg-black\/70 {
+  background-color: rgba(15, 23, 42, 0.36);
+}
+
+/* Light-mode readable diff highlights */
+[data-theme-mode="light"] .bg-emerald-500\/12 {
+  background-color: rgba(16, 185, 129, 0.14);
+}
+[data-theme-mode="light"] .bg-rose-500\/12 {
+  background-color: rgba(244, 63, 94, 0.12);
+}
+
+/* Ensure solid accent buttons ALWAYS keep crisp pure-white ink */
+[data-theme] [class*="bg-sky-600"],
+[data-theme] [class*="bg-sky-500"].text-white,
+[data-theme] [class*="bg-emerald-600"],
+[data-theme] [class*="bg-violet-600"],
+[data-theme] [class*="bg-indigo-600"],
+[data-theme] [class*="bg-rose-600"],
+[data-theme] [class*="bg-amber-600"] {
+  color: #ffffff;
+}
+
+/* ----------------------------------------------------------------------------
+ * 3A. SKEUOMORPHIC LIGHT (Brushed Aluminum + Tactile Embossed Hardware)
+ * ---------------------------------------------------------------------------- */
+[data-theme-style="skeuo-light"] header,
+[data-theme-style="skeuo-light"] nav {
+  background-image:
+    repeating-linear-gradient(90deg, transparent 0 2px, rgba(255, 255, 255, 0.28) 2px 3px),
+    linear-gradient(180deg, #f7f8fa 0%, #e4e7ec 55%, #d6dbe2 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    inset 0 -1px 0 rgba(120, 130, 145, 0.45),
+    0 2px 8px rgba(15, 23, 42, 0.08);
+}
+
+[data-theme-style="skeuo-light"] aside,
+[data-theme-style="skeuo-light"] section {
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0 3px,
+    rgba(255, 255, 255, 0.22) 3px 4px
+  );
+  box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.72);
+}
+
+[data-theme-style="skeuo-light"] button:not(:disabled) {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.65),
+    0 1px 2px rgba(15, 23, 42, 0.14);
+}
+
+[data-theme-style="skeuo-light"] button:not(:disabled):active {
+  transform: translateY(1px);
+  box-shadow: inset 0 2px 4px rgba(15, 23, 42, 0.22);
+}
+
+[data-theme-style="skeuo-light"] [class*="bg-sky-600"],
+[data-theme-style="skeuo-light"] [class*="bg-emerald-600"],
+[data-theme-style="skeuo-light"] [class*="bg-violet-600"] {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.26) 0%, rgba(0, 0, 0, 0.08) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.5),
+    0 2px 4px rgba(15, 23, 42, 0.22);
+}
+
+[data-theme-style="skeuo-light"] input,
+[data-theme-style="skeuo-light"] textarea,
+[data-theme-style="skeuo-light"] select {
+  box-shadow:
+    inset 0 2px 4px rgba(15, 23, 42, 0.12),
+    0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+[data-theme-style="skeuo-light"] .rounded-xl,
+[data-theme-style="skeuo-light"] .rounded-2xl {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.88),
+    0 3px 10px rgba(15, 23, 42, 0.09);
+}
+
+/* ----------------------------------------------------------------------------
+ * 3B. SKEUOMORPHIC DARK (Obsidian Leather + Burnished Brass)
+ * ---------------------------------------------------------------------------- */
+[data-theme-style="skeuo-dark"] body,
+[data-theme-style="skeuo-dark"] main {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 0);
+  background-size: 6px 6px;
+}
+
+[data-theme-style="skeuo-dark"] header,
+[data-theme-style="skeuo-dark"] nav {
+  background-image: linear-gradient(180deg, #25211d 0%, #1a1715 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 238, 210, 0.1),
+    0 3px 12px rgba(0, 0, 0, 0.55);
+}
+
+[data-theme-style="skeuo-dark"] button:not(:disabled) {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 240, 215, 0.12),
+    0 2px 4px rgba(0, 0, 0, 0.45);
+}
+
+[data-theme-style="skeuo-dark"] button:not(:disabled):active {
+  transform: translateY(1px);
+  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.65);
+}
+
+[data-theme-style="skeuo-dark"] [class*="bg-sky-600"] {
+  background-image: linear-gradient(135deg, #ddb171 0%, #9b6a2c 55%, #c8944a 100%);
+  color: #16110b;
+  font-weight: 600;
+}
+
+[data-theme-style="skeuo-dark"] input,
+[data-theme-style="skeuo-dark"] textarea,
+[data-theme-style="skeuo-dark"] select {
+  box-shadow:
+    inset 0 2px 6px rgba(0, 0, 0, 0.62),
+    0 1px 0 rgba(255, 235, 200, 0.06);
+}
+
+[data-theme-style="skeuo-dark"] .rounded-xl,
+[data-theme-style="skeuo-dark"] .rounded-2xl {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 238, 210, 0.09),
+    0 6px 18px rgba(0, 0, 0, 0.42);
+}
+
+/* ----------------------------------------------------------------------------
+ * 3C. FLAT SWISS MINIMAL (Zero Radius, Zero Shadow, Crisp Graphic Grid)
+ * ---------------------------------------------------------------------------- */
+[data-theme-style="flat"] .rounded:not(.td-theme-card),
+[data-theme-style="flat"] .rounded-md:not(.td-theme-card),
+[data-theme-style="flat"] .rounded-lg:not(.td-theme-card),
+[data-theme-style="flat"] .rounded-xl:not(.td-theme-card),
+[data-theme-style="flat"] .rounded-2xl:not(.td-theme-card) {
+  border-radius: 0px;
+  box-shadow: none;
+}
+
+[data-theme-style="flat"] .rounded-full:not(.td-swatch) {
+  border-radius: 2px;
+}
+
+[data-theme-style="flat"] header {
+  border-bottom: 2px solid #111111;
+}
+
+/* ----------------------------------------------------------------------------
+ * 3D. FLAT CYBER HARD-EDGE (Zero Blur, Crisp 2px Corners, Hard Offset Shadow)
+ * ---------------------------------------------------------------------------- */
+[data-theme-style="cyber"] .rounded,
+[data-theme-style="cyber"] .rounded-md,
+[data-theme-style="cyber"] .rounded-lg,
+[data-theme-style="cyber"] .rounded-xl,
+[data-theme-style="cyber"] .rounded-2xl {
+  border-radius: 2px;
+}
+
+[data-theme-style="cyber"] header {
+  border-bottom: 1px solid var(--td-accent);
+}
+
+[data-theme-style="cyber"] [class*="bg-sky-600"],
+[data-theme-style="cyber"] .shadow-2xl {
+  box-shadow: 3px 3px 0 var(--td-accent);
+}
+
+[data-theme-style="cyber"] [class*="bg-sky-600"] {
+  color: #040507;
+  font-weight: 700;
+}
+
+/* ----------------------------------------------------------------------------
+ * 3E. iOS / macOS LIQUID GLASS (Frosted Translucent Layers + Ambient Glow)
+ * ---------------------------------------------------------------------------- */
+[data-theme-style="ios-light"] body,
+[data-theme-style="ios-light"] #root > div {
+  background-color: #eaf0fa;
+  background-image:
+    radial-gradient(50% 45% at 12% 8%, rgba(56, 189, 248, 0.22), transparent 70%),
+    radial-gradient(45% 45% at 88% 12%, rgba(167, 139, 250, 0.20), transparent 70%),
+    radial-gradient(45% 50% at 50% 95%, rgba(251, 146, 60, 0.14), transparent 70%);
+}
+
+[data-theme-style="ios-dark"] body,
+[data-theme-style="ios-dark"] #root > div {
+  background-color: #090b12;
+  background-image:
+    radial-gradient(55% 45% at 18% 0%, rgba(99, 102, 241, 0.24), transparent 70%),
+    radial-gradient(45% 40% at 86% 14%, rgba(14, 165, 233, 0.16), transparent 70%),
+    radial-gradient(50% 45% at 50% 100%, rgba(168, 85, 247, 0.14), transparent 70%);
+}
+
+[data-theme-style="ios-light"] header,
+[data-theme-style="ios-light"] aside,
+[data-theme-style="ios-light"] section,
+[data-theme-style="ios-light"] nav,
+[data-theme-style="ios-dark"] header,
+[data-theme-style="ios-dark"] aside,
+[data-theme-style="ios-dark"] section,
+[data-theme-style="ios-dark"] nav {
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+
+[data-theme-style="ios-light"] .rounded-xl,
+[data-theme-style="ios-light"] .rounded-2xl,
+[data-theme-style="ios-dark"] .rounded-xl,
+[data-theme-style="ios-dark"] .rounded-2xl {
+  backdrop-filter: blur(22px) saturate(175%);
+  -webkit-backdrop-filter: blur(22px) saturate(175%);
+  box-shadow:
+    inset 0 1px 0 var(--td-glass-rim),
+    0 8px 28px rgba(10, 18, 32, 0.14);
+}
+
+[data-theme-style="ios-light"] .rounded-lg,
+[data-theme-style="ios-dark"] .rounded-lg {
+  border-radius: 12px;
+}
+[data-theme-style="ios-light"] .rounded-xl,
+[data-theme-style="ios-dark"] .rounded-xl {
+  border-radius: 16px;
+}
+[data-theme-style="ios-light"] .rounded-2xl,
+[data-theme-style="ios-dark"] .rounded-2xl {
+  border-radius: 22px;
+}
+
+/* ----------------------------------------------------------------------------
+ * 3F. ANDROID MATERIAL YOU / M3 (Tonal Elevation + Pill Buttons + Soft Radii)
+ * ---------------------------------------------------------------------------- */
+[data-theme-style="android"] .rounded-lg {
+  border-radius: 16px;
+}
+[data-theme-style="android"] .rounded-xl {
+  border-radius: 20px;
+}
+[data-theme-style="android"] .rounded-2xl {
+  border-radius: 26px;
+}
+
+[data-theme-style="android"] button:not(.td-theme-card):not([class*="w-full text-left"]) {
+  border-radius: 9999px;
+}
+
+[data-theme-style="android"] .shadow-2xl,
+[data-theme-style="android"] .shadow-xl {
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.14);
+}
+
+/* ----------------------------------------------------------------------------
+ * 3G. BIG-TECH PRO: LINEAR / GITHUB / NOTION
+ * ---------------------------------------------------------------------------- */
+[data-theme-style="linear"] .rounded-xl,
+[data-theme-style="linear"] .rounded-2xl {
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+[data-theme-style="linear"] .rounded-lg {
+  border-radius: 6px;
+}
+
+[data-theme-style="github"] .rounded-lg,
+[data-theme-style="github"] .rounded-xl {
+  border-radius: 6px;
+}
+
+[data-theme-style="github"] header {
+  box-shadow: inset 0 -1px 0 #d0d7de;
+}
+
+[data-theme-style="notion"] .rounded-lg,
+[data-theme-style="notion"] .rounded-xl {
+  border-radius: 8px;
+}
+
+/* ----------------------------------------------------------------------------
+ * 4. Optional User Radius Override (works on top of any theme!)
+ * ---------------------------------------------------------------------------- */
+[data-radius-override="sharp"] .rounded,
+[data-radius-override="sharp"] .rounded-md,
+[data-radius-override="sharp"] .rounded-lg,
+[data-radius-override="sharp"] .rounded-xl,
+[data-radius-override="sharp"] .rounded-2xl {
+  border-radius: 2px;
+}
+
+[data-radius-override="medium"] .rounded-lg {
+  border-radius: 8px;
+}
+[data-radius-override="medium"] .rounded-xl {
+  border-radius: 12px;
+}
+[data-radius-override="medium"] .rounded-2xl {
+  border-radius: 16px;
+}
+
+[data-radius-override="pill"] .rounded-lg {
+  border-radius: 16px;
+}
+[data-radius-override="pill"] .rounded-xl {
+  border-radius: 22px;
+}
+[data-radius-override="pill"] .rounded-2xl {
+  border-radius: 28px;
+}
+[data-radius-override="pill"] button:not(.td-theme-card):not([class*="w-full text-left"]) {
+  border-radius: 9999px;
+}

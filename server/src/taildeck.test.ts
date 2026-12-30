@@ -456,6 +456,20 @@ describe('sqlite store, config manager, and Fastify API', () => {
       const uploadedPath = (imgRes.json() as { path: string }).path;
       assert.ok(fs.existsSync(uploadedPath));
       fs.unlinkSync(uploadedPath);
+
+      // Theme persistence across config reload
+      const patchTheme = await ctx.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        payload: JSON.stringify({
+          theme: { id: 'ios-liquid-light', accentOverride: 'apple-blue', radiusOverride: 'pill', terminalFontSize: 14 },
+        }),
+      });
+      assert.equal(patchTheme.statusCode, 200);
+      const reloadedCfg = new ConfigManager(configPath).get();
+      assert.equal(reloadedCfg.theme?.id, 'ios-liquid-light');
+      assert.equal(reloadedCfg.theme?.terminalFontSize, 14);
     } finally {
       await ctx.close();
       fs.rmSync(tmp, { recursive: true, force: true });

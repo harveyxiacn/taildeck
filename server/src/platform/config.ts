@@ -139,6 +139,7 @@ export class ConfigManager {
         hosts: Array.isArray(parsed.hosts) && parsed.hosts.length > 0 ? parsed.hosts : fallback.hosts,
         notifyOnComplete: typeof parsed.notifyOnComplete === 'boolean' ? parsed.notifyOnComplete : fallback.notifyOnComplete,
         defaultWithGit: typeof parsed.defaultWithGit === 'boolean' ? parsed.defaultWithGit : fallback.defaultWithGit,
+        theme: parsed.theme && typeof parsed.theme.id === 'string' ? parsed.theme : undefined,
       };
       return merged;
     } catch {

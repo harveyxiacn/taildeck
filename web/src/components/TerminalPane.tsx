@@ -5,6 +5,12 @@ import { WebLinksAddon } from '@xterm/addon-web-links';
 import { Plug, RefreshCw, Terminal as TerminalIcon } from 'lucide-react';
 import type { HostConfig } from '@taildeck/shared';
 import { buildWsUrl } from '../api';
+import {
+  getThemeById,
+  loadSavedThemePref,
+  THEME_CHANGE_EVENT,
+  type TailDeckTheme,
+} from '../lib/themes';
 
 interface TerminalPaneProps {
   hosts: HostConfig[];
@@ -34,16 +40,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     const el = containerRef.current;
     if (!el || !hostId) return;
 
+    const savedPref = loadSavedThemePref();
+    const activeTheme = getThemeById(savedPref.id);
+
     const term = new XTerm({
       cursorBlink: true,
-      fontSize: 13,
+      fontSize: savedPref.terminalFontSize || 13,
       fontFamily: '"JetBrains Mono", "SF Mono", Menlo, monospace',
-      theme: {
-        background: '#080c14',
-        foreground: '#e2e8f0',
-        cursor: '#38bdf8',
-        selectionBackground: '#1e3a5f',
-      },
+      theme: activeTheme.xterm,
       scrollback: 5000,
     });
 
@@ -52,6 +56,21 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     term.loadAddon(new WebLinksAddon());
     term.open(el);
     fit.fit();
+
+    const onThemeChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ theme: TailDeckTheme; pref: { terminalFontSize?: number } }>).detail;
+      if (!detail) return;
+      term.options.theme = detail.theme.xterm;
+      if (detail.pref.terminalFontSize) {
+        term.options.fontSize = detail.pref.terminalFontSize;
+      }
+      try {
+        fit.fit();
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener(THEME_CHANGE_EVENT, onThemeChange);
 
     setStatus('connecting');
     setStatusMsg(`正在经 Tailscale SSH 连接 ${hostId}...`);
@@ -119,6 +138,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     resizeObserver.observe(el);
 
     return () => {
+      window.removeEventListener(THEME_CHANGE_EVENT, onThemeChange);
       resizeObserver.disconnect();
       dataDisposable.dispose();
       ws.close();

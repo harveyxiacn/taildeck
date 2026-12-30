@@ -22,6 +22,7 @@ import {
   Layers,
   Lock,
   MessageSquare,
+  Palette,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -57,6 +58,7 @@ import type {
   SearchHit,
   SyncBackendMode,
   SyncSessionInfo,
+  ThemePreference,
   ThreadRecord,
   WsServerEvent,
 } from '@taildeck/shared';
@@ -66,6 +68,12 @@ import type { CommandAction } from './components/CommandPalette';
 import { GitPanel } from './components/GitPanel';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { formatFriendlyError } from './lib/errorHints';
+import {
+  applyThemeToDocument,
+  getThemeById,
+  loadSavedThemePref,
+  TAILDECK_THEMES,
+} from './lib/themes';
 
 // Code-split heavy panes & modals for crisp initial load (<250KB)
 const TerminalPane = lazy(() => import('./components/TerminalPane').then((m) => ({ default: m.TerminalPane })));
@@ -77,6 +85,9 @@ const CommandPalette = lazy(() => import('./components/CommandPalette').then((m)
 const AgentHubModal = lazy(() => import('./components/AgentHubModal').then((m) => ({ default: m.AgentHubModal })));
 const MissionControlModal = lazy(() =>
   import('./components/MissionControlModal').then((m) => ({ default: m.MissionControlModal }))
+);
+const ThemeStudioModal = lazy(() =>
+  import('./components/ThemeStudioModal').then((m) => ({ default: m.ThemeStudioModal }))
 );
 
 interface Toast {
@@ -293,6 +304,8 @@ export default function App() {
   const [agentHubTab, setAgentHubTab] = useState<'tools' | 'roles' | 'analytics'>('tools');
   const [missionOpen, setMissionOpen] = useState(false);
   const [missionTab, setMissionTab] = useState<'pipelines' | 'memory'>('pipelines');
+  const [themeOpen, setThemeOpen] = useState(false);
+  const [themePref, setThemePref] = useState<ThemePreference>(() => loadSavedThemePref());
   const [creatingThread, setCreatingThread] = useState(false);
 
   // Resizable & collapsible desktop panes
@@ -369,6 +382,10 @@ export default function App() {
       setPendingApprovals(data.pendingApprovals);
       setLocalRuns(data.localRuns);
       setWithGitSync(data.config.defaultWithGit);
+      if (data.config.theme?.id) {
+        setThemePref(data.config.theme);
+        applyThemeToDocument(data.config.theme);
+      }
 
       if (data.config.hosts.length > 0) {
         setSelectedHostId((prev) =>
@@ -918,8 +935,38 @@ export default function App() {
     return buildRemoteDevPath(host.remoteDevRoot, boot.config.workstationId, slug);
   }, [boot, selectedProject, selectedHostId, activeWorktreeSlug]);
 
+  const handleThemeChange = useCallback(
+    (next: ThemePreference) => {
+      setThemePref(next);
+      const applied = applyThemeToDocument(next);
+      void api.updateConfig({ theme: next }).catch(() => undefined);
+      setBoot((prev) => (prev ? { ...prev, config: { ...prev.config, theme: next } } : prev));
+      toast(`已切换主题：${applied.name} (${applied.categoryLabel})`, 'info');
+    },
+    [toast]
+  );
+
+  const activeTheme = useMemo(() => getThemeById(themePref.id), [themePref.id]);
+
   const paletteActions = useMemo<CommandAction[]>(() => {
     const acts: CommandAction[] = [
+      {
+        id: 'open-theme-studio',
+        label: `外观与主题中心（当前：${activeTheme.name}，共 ${TAILDECK_THEMES.length} 套风格）`,
+        category: '外观',
+        run: () => setThemeOpen(true),
+      },
+      ...['skeuo-aluminum', 'skeuo-leather', 'flat-swiss', 'ios-liquid-light', 'ios-midnight-glass', 'android-terracotta', 'pro-linear', 'pro-github-light'].map(
+        (tid) => {
+          const t = getThemeById(tid);
+          return {
+            id: `theme-${t.id}`,
+            label: `切换主题：${t.name} · ${t.categoryLabel}`,
+            category: '外观',
+            run: () => handleThemeChange({ ...themePref, id: t.id }),
+          };
+        }
+      ),
       {
         id: 'new-project',
         label: '新建 / 克隆 / 导入本地项目',
@@ -1042,7 +1089,7 @@ export default function App() {
       }
     }
     return acts;
-  }, [centerMode, leftCollapsed, rightCollapsed, selectedThread, boot, handleNewThread, refreshProjects, toast]);
+  }, [centerMode, leftCollapsed, rightCollapsed, selectedThread, boot, activeTheme, themePref, handleThemeChange, handleNewThread, refreshProjects, toast]);
 
   const activeThreadApprovals = pendingApprovals.filter((a) => a.threadId === selectedThreadId);
 
@@ -1226,6 +1273,19 @@ export default function App() {
               手机链接
             </button>
           )}
+
+          <button
+            onClick={() => setThemeOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900/90 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+            title={`切换外观与配色主题（当前：${activeTheme.name}）`}
+          >
+            <Palette className="h-3.5 w-3.5 text-sky-400" />
+            <span
+              className="h-2 w-2 rounded-full ring-1 ring-white/30"
+              style={{ background: activeTheme.preview.accent }}
+            />
+            <span className="hidden xl:inline">主题</span>
+          </button>
 
           <button
             onClick={() => {
@@ -2385,6 +2445,15 @@ export default function App() {
               setMobileTab('chat');
             }}
             onToast={toast}
+          />
+        )}
+
+        {themeOpen && (
+          <ThemeStudioModal
+            open={themeOpen}
+            onClose={() => setThemeOpen(false)}
+            pref={themePref}
+            onChange={handleThemeChange}
           />
         )}
       </Suspense>

@@ -11,6 +11,7 @@
 - **零污染 Checkpoint 时间轴快照**：每轮 Agent 执行前自动通过隐藏 Git ref（`refs/taildeck/checkpoints/*`）备份工作区（含未追踪文件、不污染 Commit 历史），随时一键无损回滚或 Fork 到隔离 `git worktree` 平行探索。
 - **零信任分级风险审批 + 审计日志 + 远端 WAL 断线续传 + 用量观测**：自动评估工具调用风险（`low` / `medium` / `high` / `critical`），低风险只读调用可自动放行并记入审计日志，高危/生产操作弹窗展示风险原因与回滚提示；远端流式输出同步落盘 WAL 日志，断网或电脑休眠后可一键续传；完整记录各主机/引擎/项目的 Token、费用与平均耗时。
 - **双通道同步（Mutagen + Git-native）+ 截图直传 + SSH 端口转发预览**：支持实时增量 **Mutagen** 与轻量零守护进程 **Git-native** 补丁双同步模式，守住 VPS 空间；输入框支持 `⌘V` 粘贴或拖拽截图自动传至远端 VPS 供 Claude/Codex 视觉分析；自动识别远端监听端口并一键建立 `ssh -N -L` 本地预览隧道。
+- **多风格主题工作室（13 套主题 + 精细调校）**：内置 **拟物化**（拉丝铝浅色 / 黑曜皮革暗色）、**扁平化**（瑞士极简白 / 赛博高对比暗）、**iOS / macOS**（Liquid Glass 亮白 / 午夜毛玻璃）、**Android Material You**（莫奈暖陶浅色 / 鼠尾草绿深色）及 **大厂开发者软件**（Linear 极夜 / GitHub Primer 浅色 / VS Code 东京之夜 / Notion 暖纸白）共 13 套主题，支持 9 组强调色覆盖、圆角风格切换与 xterm.js 终端热更新配色（多端配置同步持久化）。
 - **跨平台原生终端（`xterm.js` + 纯 JS `ssh2`）& Rust/Tauri v2 桌面端**：零 `node-pty` / C++ 编译依赖，仅监听 `127.0.0.1` 与 Tailscale 内网 IP（绝不暴露公网），提供超轻系统托盘桌面端，手机 / iPad 在 Tailscale 内网亦可随时审批与查 Diff。
 
 ## 快速开始
