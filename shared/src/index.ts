@@ -16,8 +16,31 @@ export function buildRemoteDevPath(remoteDevRoot: string, workstationId: string,
 
 export function parseAgentMention(
   text: string,
-  hosts: Array<{ id: string; alias: string }>
-): { hostId: string; engine: AgentEngine; cleanedPrompt: string } | null {
+  hosts: Array<{ id: string; alias: string }>,
+  roles: Array<{ id: string; slug: string; hostId: string; engine: AgentEngine }> = []
+): { hostId: string; engine: AgentEngine; roleId?: string; cleanedPrompt: string } | null {
+  // 1. Check user-defined custom roles first (@architect, @coder, @reviewer, @fast, or any user slug)
+  if (roles.length > 0) {
+    const roleRegex = /(?:^|\s)@([a-zA-Z0-9_-]+)(?=\s|$)/g;
+    let rm: RegExpExecArray | null;
+    while ((rm = roleRegex.exec(text)) !== null) {
+      const token = rm[1].toLowerCase();
+      const matchedRole = roles.find((r) => r.slug.toLowerCase() === token);
+      if (matchedRole) {
+        const start = rm.index;
+        const end = start + rm[0].length;
+        const cleaned = `${text.slice(0, start)} ${text.slice(end)}`.replace(/\s+/g, ' ').trim();
+        return {
+          hostId: matchedRole.engine === 'local-claude' ? 'local' : matchedRole.hostId,
+          engine: matchedRole.engine,
+          roleId: matchedRole.id,
+          cleanedPrompt: cleaned,
+        };
+      }
+    }
+  }
+
+  // 2. Built-in @local-claude
   const localMatch = text.match(/(?:^|\s)@local-claude\b/i);
   if (localMatch && localMatch.index !== undefined) {
     const start = localMatch.index;
@@ -30,6 +53,7 @@ export function parseAgentMention(
     };
   }
 
+  // 3. Built-in @<host>-claude / @<host>-codex
   const regex = /(?:^|\s)@([a-zA-Z0-9_-]+)-(claude|codex)\b/gi;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {

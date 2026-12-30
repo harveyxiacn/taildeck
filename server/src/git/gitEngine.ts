@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   GitCommitSummary,
@@ -9,6 +10,7 @@ import type {
   GitStatusPayload,
   ProjectFileEntry,
   ProjectInfo,
+  ProjectMemoryRecord,
   SyncSessionInfo,
   WorktreeInfo,
 } from '@taildeck/shared';
@@ -697,5 +699,148 @@ export class GitEngine {
       message: `${prefix}(${status.branch || 'main'}): update ${topFiles}${more}`,
       source: 'heuristic',
     };
+  }
+
+  async createCheckpointSnapshot(
+    cwd: string,
+    label: string
+  ): Promise<{ gitRef: string; commitSha: string; branch: string; dirtyCount: number } | null> {
+    if (!fs.existsSync(path.join(cwd, '.git'))) return null;
+    const git = this.getGitBin();
+    const status = await this.getStatus(cwd);
+    const tmpIndex = path.join(os.tmpdir(), `taildeck-idx-${crypto.randomUUID()}`);
+    const env: NodeJS.ProcessEnv = {
+      GIT_INDEX_FILE: tmpIndex,
+      GIT_AUTHOR_NAME: 'TailDeck Checkpoint',
+      GIT_AUTHOR_EMAIL: 'checkpoint@taildeck.local',
+      GIT_COMMITTER_NAME: 'TailDeck Checkpoint',
+      GIT_COMMITTER_EMAIL: 'checkpoint@taildeck.local',
+    };
+
+    try {
+      const headRes = await execBin(git, ['rev-parse', '--verify', 'HEAD'], { cwd, timeoutMs: 8000 });
+      const headSha = headRes.code === 0 ? headRes.stdout.trim() : null;
+
+      if (headSha) {
+        await execBin(git, ['read-tree', headSha], { cwd, env, timeoutMs: 10000 });
+      }
+      const addRes = await execBin(git, ['add', '-A'], { cwd, env, timeoutMs: 15000 });
+      if (addRes.code !== 0) {
+        throw new Error(`checkpoint add 失败: ${addRes.stderr || addRes.stdout}`);
+      }
+      const treeRes = await execBin(git, ['write-tree'], { cwd, env, timeoutMs: 10000 });
+      if (treeRes.code !== 0) {
+        throw new Error(`checkpoint write-tree 失败: ${treeRes.stderr || treeRes.stdout}`);
+      }
+      const treeSha = treeRes.stdout.trim();
+
+      const commitArgs = ['commit-tree', treeSha];
+      if (headSha) commitArgs.push('-p', headSha);
+      commitArgs.push('-m', `taildeck-checkpoint: ${label}`);
+
+      const commitRes = await execBin(git, commitArgs, { cwd, env, timeoutMs: 10000 });
+      if (commitRes.code !== 0) {
+        throw new Error(`checkpoint commit-tree 失败: ${commitRes.stderr || commitRes.stdout}`);
+      }
+      const commitSha = commitRes.stdout.trim();
+      const refSlug = `${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+      const gitRef = `refs/taildeck/checkpoints/${refSlug}`;
+      await execBin(git, ['update-ref', gitRef, commitSha], { cwd, timeoutMs: 8000 });
+
+      return {
+        gitRef,
+        commitSha,
+        branch: status.branch || 'HEAD',
+        dirtyCount: status.files.length,
+      };
+    } finally {
+      try {
+        if (fs.existsSync(tmpIndex)) fs.unlinkSync(tmpIndex);
+      } catch {
+        // ignore temp index cleanup errors
+      }
+    }
+  }
+
+  async restoreCheckpoint(cwd: string, commitSha: string): Promise<void> {
+    if (!fs.existsSync(path.join(cwd, '.git'))) {
+      throw new Error('目标目录不是 Git 仓库，无法回滚 Checkpoint');
+    }
+    const verify = await this.runGit(cwd, ['cat-file', '-e', `${commitSha}^{commit}`]);
+    if (verify.code !== 0) {
+      throw new Error(`找不到对应的 Checkpoint 对象: ${commitSha}`);
+    }
+
+    const readRes = await this.runGit(cwd, ['read-tree', '--reset', '-u', commitSha]);
+    if (readRes.code !== 0) {
+      throw new Error(`回滚工作区失败: ${readRes.stderr || readRes.stdout}`);
+    }
+    // Remove untracked non-ignored files added after checkpoint without touching .gitignore files (e.g. node_modules)
+    await this.runGit(cwd, ['clean', '-fd']);
+    // Restore staging index to HEAD while leaving restored checkpoint files intact in working tree
+    const headRes = await this.runGit(cwd, ['rev-parse', '--verify', 'HEAD']);
+    if (headRes.code === 0) {
+      await this.runGit(cwd, ['reset', '--mixed', 'HEAD']);
+    }
+  }
+
+  async forkCheckpointToWorktree(mainRepoPath: string, commitSha: string, rawSlug: string): Promise<WorktreeInfo> {
+    const slug = sanitizeSlug(rawSlug || `fork-${Date.now().toString(36)}`);
+    const repoName = sanitizeSlug(path.basename(mainRepoPath));
+    const worktreesRoot = path.join(path.dirname(mainRepoPath), '.taildeck-worktrees');
+    fs.mkdirSync(worktreesRoot, { recursive: true });
+    const wtPath = path.join(worktreesRoot, `${repoName}--${slug}`);
+    const branchName = `td/${slug}`;
+
+    const res = await this.runGit(mainRepoPath, ['worktree', 'add', '-b', branchName, wtPath, commitSha]);
+    if (res.code !== 0) {
+      throw new Error(`从 Checkpoint 创建 Fork Worktree 失败: ${res.stderr || res.stdout}`);
+    }
+
+    const list = await this.listWorktrees(mainRepoPath);
+    const created = list.find((w) => path.resolve(w.path) === path.resolve(wtPath));
+    if (!created) throw new Error('Fork Worktree 已创建但未能读取状态');
+    return created;
+  }
+
+  writeMemoriesMarkdown(projectPath: string, memories: ProjectMemoryRecord[]): string {
+    const categoryNames: Record<ProjectMemoryRecord['category'], string> = {
+      decision: '架构与技术决策 (Decisions)',
+      constraint: '硬性约束与边界 (Constraints)',
+      pitfall: '踩坑与避坑记录 (Pitfalls)',
+      command: '已验证常用命令 (Verified Commands)',
+    };
+    const grouped = new Map<ProjectMemoryRecord['category'], ProjectMemoryRecord[]>();
+    for (const m of memories) {
+      const list = grouped.get(m.category) || [];
+      list.push(m);
+      grouped.set(m.category, list);
+    }
+
+    const lines: string[] = [
+      '# TailDeck Project Memory',
+      '',
+      `> 由 TailDeck 自动维护的跨 Agent 项目决策与避坑账本（更新于 ${new Date().toISOString()}）。`,
+      '',
+    ];
+
+    for (const cat of ['decision', 'constraint', 'pitfall', 'command'] as const) {
+      const list = grouped.get(cat);
+      if (!list || list.length === 0) continue;
+      lines.push(`## ${categoryNames[cat]}`, '');
+      for (const m of list) {
+        const pin = m.pinned ? ' [置顶]' : '';
+        lines.push(`- **${m.title}**${pin}: ${m.content}`);
+      }
+      lines.push('');
+    }
+
+    if (memories.length === 0) {
+      lines.push('_暂无项目记忆条目。_', '');
+    }
+
+    const target = path.join(projectPath, '.taildeck-memory.md');
+    fs.writeFileSync(target, lines.join('\n'), 'utf8');
+    return target;
   }
 }

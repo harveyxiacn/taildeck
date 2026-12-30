@@ -1,0 +1,76 @@
+# TailDeck Cross-Platform CI & Tauri v2 Release Workflow Template
+#
+# Copy this file to `.github/workflows/release.yml` when your GitHub token has
+# the `workflow` scope (or add it via the GitHub web UI) to automatically build
+# and attach macOS (x86_64 + arm64), Windows (NSIS/MSI), and Linux (AppImage/deb)
+# installers to every `v*` tag release.
+
+name: Build & Release TailDeck
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Typecheck & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
+  desktop-release:
+    name: Build Tauri v2 (${{ matrix.platform }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-intel
+            os: macos-13
+            args: '--target x86_64-apple-darwin'
+          - platform: macos-arm64
+            os: macos-latest
+            args: '--target aarch64-apple-darwin'
+          - platform: windows-x64
+            os: windows-latest
+            args: ''
+          - platform: ubuntu-x64
+            os: ubuntu-22.04
+            args: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux webkit2gtk dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Build TailDeck workspace
+        run: |
+          npm ci
+          npm run build
+      - name: Build Tauri desktop bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: 'TailDeck ${{ github.ref_name }}'
+          releaseDraft: true
+          args: ${{ matrix.args }}

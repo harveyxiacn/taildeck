@@ -1,21 +1,33 @@
 import type {
+  AgentCatalogItem,
   AgentEngine,
+  AgentRoleConfig,
+  AuditLogRecord,
+  CheckpointRecord,
   GitDiffFile,
   GitStatusPayload,
   HostConfig,
   HostMetrics,
   LocalRunInfo,
+  MachineToolScanResult,
   MessageRecord,
   PendingApproval,
   PermissionPolicy,
+  PipelineRunRecord,
+  PipelineStepSpec,
   PlatformInfo,
+  PortForwardInfo,
   ProjectFileEntry,
   ProjectInfo,
+  ProjectMemoryRecord,
   PromptTemplate,
   SearchHit,
+  SyncBackendMode,
   SyncSessionInfo,
   TailDeckConfig,
   ThreadRecord,
+  UsageAnalyticsSummary,
+  WorktreeInfo,
 } from '@taildeck/shared';
 
 export interface BootstrapPayload {
@@ -27,6 +39,9 @@ export interface BootstrapPayload {
   syncs: SyncSessionInfo[];
   threads: ThreadRecord[];
   templates: PromptTemplate[];
+  roles: AgentRoleConfig[];
+  pipelines: PipelineRunRecord[];
+  portForwards: PortForwardInfo[];
   pendingApprovals: PendingApproval[];
   hostMetrics: HostMetrics[];
   localRuns: Array<LocalRunInfo & { output: string }>;
@@ -271,14 +286,23 @@ export const api = {
       hostId?: string;
       engine?: AgentEngine;
       permissionPolicy?: PermissionPolicy;
+      roleId?: string;
       withGit?: boolean;
+      syncMode?: SyncBackendMode;
+      injectMemory?: boolean;
       attachments?: string[];
+      imagePaths?: string[];
     }
   ) =>
     request<{ thread: ThreadRecord }>(`/api/threads/${encodeURIComponent(threadId)}/send`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  reattachThread: (threadId: string) =>
+    request<{ replayedLines: number; newByteOffset: number; status: string }>(
+      `/api/threads/${encodeURIComponent(threadId)}/reattach`,
+      { method: 'POST', body: '{}' }
+    ),
   abortThread: (threadId: string) =>
     request<{ aborted: boolean }>(`/api/threads/${encodeURIComponent(threadId)}/abort`, { method: 'POST' }),
   resolveApproval: (approvalId: string, approved: boolean) =>
@@ -297,4 +321,114 @@ export const api = {
   startRun: (body: { projectId: string; command: string; worktreePath?: string }) =>
     request<{ run: LocalRunInfo }>('/api/runs', { method: 'POST', body: JSON.stringify(body) }),
   stopRun: (runId: string) => request<{ stopped: boolean }>(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST' }),
+
+  // v0.2 Roles
+  listRoles: () => request<{ roles: AgentRoleConfig[] }>('/api/roles'),
+  upsertRole: (role: Partial<AgentRoleConfig>) =>
+    request<{ role: AgentRoleConfig; roles: AgentRoleConfig[] }>('/api/roles', {
+      method: 'POST',
+      body: JSON.stringify(role),
+    }),
+  deleteRole: (id: string) =>
+    request<{ roles: AgentRoleConfig[] }>(`/api/roles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // v0.2 Agent & Harness Scanner / Installer / Upgrade Center
+  getToolsCatalog: () => request<{ catalog: AgentCatalogItem[] }>('/api/tools/catalog'),
+  scanTools: (target: string, checkUpdates = false) =>
+    request<{ result?: MachineToolScanResult; results?: MachineToolScanResult[] }>(
+      `/api/tools/scan?target=${encodeURIComponent(target)}&checkUpdates=${checkUpdates ? '1' : '0'}`
+    ),
+  runToolAction: (body: { targetId: string; toolId: string; action: 'install' | 'upgrade' }) =>
+    request<{ command: string; code: number | null; stdout: string; stderr: string }>('/api/tools/action', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // v0.2 Checkpoint Timeline
+  listCheckpoints: (filter: { projectId?: string; threadId?: string }) => {
+    const p = new URLSearchParams();
+    if (filter.projectId) p.set('projectId', filter.projectId);
+    if (filter.threadId) p.set('threadId', filter.threadId);
+    return request<{ checkpoints: CheckpointRecord[] }>(`/api/checkpoints?${p.toString()}`);
+  },
+  createCheckpoint: (body: { projectId: string; threadId?: string; label?: string; worktreePath?: string }) =>
+    request<{ checkpoint: CheckpointRecord }>('/api/checkpoints', { method: 'POST', body: JSON.stringify(body) }),
+  restoreCheckpoint: (id: string) =>
+    request<{ ok: boolean; checkpoint: CheckpointRecord }>(`/api/checkpoints/${encodeURIComponent(id)}/restore`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  forkCheckpoint: (id: string, body: { slug?: string; hostId?: string } = {}) =>
+    request<{ worktree: WorktreeInfo; thread: ThreadRecord }>(`/api/checkpoints/${encodeURIComponent(id)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  // v0.2 Analytics & Audit
+  getUsageAnalytics: () => request<{ analytics: UsageAnalyticsSummary }>('/api/analytics/usage'),
+  listAuditLogs: (limit = 80) => request<{ logs: AuditLogRecord[] }>(`/api/audit?limit=${limit}`),
+
+  // v0.2 Project Memory
+  listMemories: (projectId: string) =>
+    request<{ memories: ProjectMemoryRecord[] }>(`/api/projects/${encodeURIComponent(projectId)}/memories`),
+  upsertMemory: (projectId: string, memory: Partial<ProjectMemoryRecord>) =>
+    request<{ memory: ProjectMemoryRecord; memories: ProjectMemoryRecord[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/memories`,
+      { method: 'POST', body: JSON.stringify(memory) }
+    ),
+  deleteMemory: (memoryId: string) =>
+    request<{ ok: boolean }>(`/api/memories/${encodeURIComponent(memoryId)}`, { method: 'DELETE' }),
+  extractMemories: (projectId: string, threadId: string) =>
+    request<{ created: ProjectMemoryRecord[]; source: 'ai' | 'heuristic'; memories: ProjectMemoryRecord[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/memories/extract`,
+      { method: 'POST', body: JSON.stringify({ threadId }) }
+    ),
+  exportMemoriesMd: (projectId: string) =>
+    request<{ filePath: string; count: number }>(
+      `/api/projects/${encodeURIComponent(projectId)}/memories/export-md`,
+      { method: 'POST', body: '{}' }
+    ),
+
+  // v0.2 Pipelines (Mission Control)
+  listPipelines: (projectId?: string) =>
+    request<{ pipelines: PipelineRunRecord[] }>(
+      `/api/pipelines${projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''}`
+    ),
+  runPipeline: (body: {
+    projectId: string;
+    worktreePath?: string;
+    name: string;
+    userGoal: string;
+    steps: PipelineStepSpec[];
+    injectMemory?: boolean;
+  }) => request<{ pipeline: PipelineRunRecord }>('/api/pipelines/run', { method: 'POST', body: JSON.stringify(body) }),
+  abortPipeline: (id: string) =>
+    request<{ aborted: boolean }>(`/api/pipelines/${encodeURIComponent(id)}/abort`, { method: 'POST', body: '{}' }),
+
+  // v0.2 Port Forward Manager
+  listPorts: () => request<{ forwards: PortForwardInfo[] }>('/api/ports'),
+  startPortForward: (body: { hostId: string; remotePort: number; localPort?: number }) =>
+    request<{ forward: PortForwardInfo; forwards: PortForwardInfo[] }>('/api/ports/start', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  stopPortForward: (id: string) =>
+    request<{ forwards: PortForwardInfo[] }>(`/api/ports/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // v0.2 Screenshot Upload & Git-Native Sync
+  uploadImage: (projectId: string, body: { filename: string; mimeType: string; base64: string }) =>
+    request<{ path: string; fileName: string; size: number }>(
+      `/api/projects/${encodeURIComponent(projectId)}/upload-image`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  gitNativePush: (body: { projectId: string; hostId: string; worktreePath?: string; worktreeSlug?: string }) =>
+    request<{ remoteDir: string; commitSummary: string }>('/api/syncs/git-native/push', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  gitNativePull: (body: { projectId: string; hostId: string; worktreePath?: string; worktreeSlug?: string }) =>
+    request<{ changedFiles: number; summary: string }>('/api/syncs/git-native/pull', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };

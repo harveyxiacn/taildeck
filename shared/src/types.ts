@@ -1,6 +1,8 @@
 export type AgentEngine = 'claude' | 'codex' | 'local-claude';
 export type HostRole = 'dev' | 'prod';
 export type PermissionPolicy = 'default' | 'acceptEdits' | 'bypass' | 'host-approve';
+export type SyncBackendMode = 'mutagen' | 'git-native';
+export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
 
 export interface OpsCommand {
   id: string;
@@ -140,7 +142,182 @@ export interface PendingApproval {
   toolName: string;
   summary: string;
   input: Record<string, unknown>;
+  riskLevel?: RiskLevel;
+  riskReasons?: string[];
   createdAt: string;
+}
+
+export interface RiskAssessment {
+  level: RiskLevel;
+  reasons: string[];
+  autoApproveAllowed: boolean;
+  rollbackHint: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  threadId: string;
+  hostId: string;
+  toolName: string;
+  summary: string;
+  riskLevel: RiskLevel;
+  decision: 'auto_approved' | 'user_approved' | 'user_denied' | 'blocked';
+  reasons: string[];
+  createdAt: string;
+}
+
+export interface CheckpointRecord {
+  id: string;
+  threadId: string;
+  projectId: string;
+  projectPath: string;
+  label: string;
+  gitRef: string;
+  commitSha: string;
+  branch: string;
+  dirtyCount: number;
+  createdAt: string;
+}
+
+export interface UsageRecord {
+  id: string;
+  threadId: string;
+  projectId: string;
+  hostId: string;
+  engine: AgentEngine;
+  model?: string;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  durationMs: number;
+  success: boolean;
+  createdAt: string;
+}
+
+export interface UsageAnalyticsSummary {
+  totalTurns: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  totalOutputTokens: number;
+  totalCostUsd: number;
+  avgDurationMs: number;
+  byHost: Array<{ hostId: string; turns: number; costUsd: number; tokens: number; avgDurationMs: number }>;
+  byEngine: Array<{ engine: string; turns: number; costUsd: number; tokens: number }>;
+  byProject: Array<{ projectId: string; turns: number; costUsd: number; tokens: number }>;
+  recent: UsageRecord[];
+}
+
+export interface ProjectMemoryRecord {
+  id: string;
+  projectId: string;
+  category: 'decision' | 'constraint' | 'pitfall' | 'command';
+  title: string;
+  content: string;
+  sourceThreadId?: string | null;
+  confidence: number;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AgentRoleConfig {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  hostId: string; // 'local' or VPS hostId
+  engine: AgentEngine;
+  systemPrompt: string;
+  permissionPolicy: PermissionPolicy;
+  color: 'sky' | 'emerald' | 'amber' | 'violet' | 'rose';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PipelineStepSpec {
+  id: string;
+  label: string;
+  roleId?: string;
+  hostId: string;
+  engine: AgentEngine;
+  promptTemplate: string;
+  permissionPolicy?: PermissionPolicy;
+}
+
+export interface PipelineRunStep extends PipelineStepSpec {
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+  threadId?: string;
+  outputSummary?: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
+export interface PipelineRunRecord {
+  id: string;
+  projectId: string;
+  projectPath: string;
+  name: string;
+  userGoal: string;
+  status: 'running' | 'done' | 'failed' | 'aborted';
+  steps: PipelineRunStep[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PortForwardInfo {
+  id: string;
+  hostId: string;
+  localPort: number;
+  remoteHost: string;
+  remotePort: number;
+  status: 'running' | 'stopped' | 'error';
+  url: string;
+  startedAt: string;
+  error?: string;
+}
+
+export interface AgentCatalogItem {
+  id: string;
+  name: string;
+  kind: 'agent' | 'harness';
+  binary: string;
+  vendor: string;
+  description: string;
+  homepage: string;
+  npmPackage?: string;
+  githubRepo?: string;
+  installCommands: {
+    linux: string;
+    darwin: string;
+    win32: string;
+  };
+  upgradeCommands: {
+    linux: string;
+    darwin: string;
+    win32: string;
+  };
+}
+
+export interface ScannedToolStatus {
+  item: AgentCatalogItem;
+  installed: boolean;
+  binaryPath?: string;
+  installedVersion?: string;
+  latestVersion?: string;
+  updateAvailable: boolean;
+  authConfigured?: boolean;
+  note?: string;
+}
+
+export interface MachineToolScanResult {
+  targetId: string; // 'local' or hostId
+  label: string;
+  os: string;
+  arch: string;
+  scannedAt: string;
+  tools: ScannedToolStatus[];
+  error?: string;
 }
 
 export interface GitFileStatus {
@@ -275,4 +452,8 @@ export type WsServerEvent =
   | { type: 'local_run_started'; run: LocalRunInfo }
   | { type: 'local_run_output'; runId: string; stream: 'stdout' | 'stderr'; chunk: string }
   | { type: 'local_run_exited'; runId: string; exitCode: number | null }
+  | { type: 'pipeline_updated'; pipeline: PipelineRunRecord }
+  | { type: 'port_forwards_updated'; forwards: PortForwardInfo[] }
+  | { type: 'checkpoint_created'; checkpoint: CheckpointRecord }
+  | { type: 'detected_port'; threadId: string; hostId: string; port: number }
   | { type: 'notification'; title: string; body: string; threadId?: string; level: 'info' | 'success' | 'warn' | 'error' };

@@ -4,12 +4,21 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   AgentEngine,
+  AgentRoleConfig,
+  AuditLogRecord,
+  CheckpointRecord,
   MessageKind,
   MessageRecord,
   PermissionPolicy,
+  PipelineRunRecord,
+  PipelineRunStep,
+  ProjectMemoryRecord,
   PromptTemplate,
+  RiskLevel,
   SearchHit,
   ThreadRecord,
+  UsageAnalyticsSummary,
+  UsageRecord,
 } from '@taildeck/shared';
 import { getAppDataDir } from '../platform/env.js';
 
@@ -77,6 +86,101 @@ export class TailDeckStore {
         agent_mention TEXT,
         body TEXT NOT NULL,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS checkpoints (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        project_path TEXT NOT NULL,
+        label TEXT NOT NULL,
+        git_ref TEXT NOT NULL,
+        commit_sha TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        dirty_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_checkpoints_thread ON checkpoints(thread_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS usage_records (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        host_id TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        model TEXT,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        success INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_records(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL,
+        host_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        risk_level TEXT NOT NULL,
+        decision TEXT NOT NULL,
+        reasons_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS project_memories (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        source_thread_id TEXT,
+        confidence REAL NOT NULL DEFAULT 0.9,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_memories_project ON project_memories(project_id, pinned DESC, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS pipelines (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        project_path TEXT NOT NULL,
+        name TEXT NOT NULL,
+        user_goal TEXT NOT NULL,
+        status TEXT NOT NULL,
+        steps_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pipelines_project ON pipelines(project_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS remote_runs (
+        thread_id TEXT PRIMARY KEY,
+        host_id TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        remote_log_path TEXT NOT NULL,
+        byte_offset INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'running',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_roles (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        host_id TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        system_prompt TEXT NOT NULL,
+        permission_policy TEXT NOT NULL DEFAULT 'acceptEdits',
+        color TEXT NOT NULL DEFAULT 'sky',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
     `);
 
@@ -384,6 +488,470 @@ export class TailDeckStore {
 
   deleteTemplate(id: string): void {
     this.db.prepare('DELETE FROM prompt_templates WHERE id = ?').run(id);
+  }
+
+  // --- Checkpoints ---
+  addCheckpoint(input: Omit<CheckpointRecord, 'id' | 'createdAt'>): CheckpointRecord {
+    const id = `cp_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO checkpoints (id, thread_id, project_id, project_path, label, git_ref, commit_sha, branch, dirty_count, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.threadId,
+        input.projectId,
+        input.projectPath,
+        input.label,
+        input.gitRef,
+        input.commitSha,
+        input.branch,
+        input.dirtyCount,
+        now
+      );
+    return { ...input, id, createdAt: now };
+  }
+
+  listCheckpoints(filter: { threadId?: string; projectId?: string }): CheckpointRecord[] {
+    const rows = (
+      filter.threadId
+        ? this.db.prepare('SELECT * FROM checkpoints WHERE thread_id = ? ORDER BY created_at DESC LIMIT 60').all(filter.threadId)
+        : filter.projectId
+          ? this.db.prepare('SELECT * FROM checkpoints WHERE project_id = ? ORDER BY created_at DESC LIMIT 60').all(filter.projectId)
+          : this.db.prepare('SELECT * FROM checkpoints ORDER BY created_at DESC LIMIT 60').all()
+    ) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      threadId: String(r.thread_id),
+      projectId: String(r.project_id),
+      projectPath: String(r.project_path),
+      label: String(r.label),
+      gitRef: String(r.git_ref),
+      commitSha: String(r.commit_sha),
+      branch: String(r.branch),
+      dirtyCount: Number(r.dirty_count) || 0,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  getCheckpoint(id: string): CheckpointRecord | null {
+    const r = this.db.prepare('SELECT * FROM checkpoints WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      threadId: String(r.thread_id),
+      projectId: String(r.project_id),
+      projectPath: String(r.project_path),
+      label: String(r.label),
+      gitRef: String(r.git_ref),
+      commitSha: String(r.commit_sha),
+      branch: String(r.branch),
+      dirtyCount: Number(r.dirty_count) || 0,
+      createdAt: String(r.created_at),
+    };
+  }
+
+  // --- Usage Analytics ---
+  addUsageRecord(input: Omit<UsageRecord, 'id' | 'createdAt'>): UsageRecord {
+    const id = `use_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO usage_records (id, thread_id, project_id, host_id, engine, model, input_tokens, cached_tokens, output_tokens, cost_usd, duration_ms, success, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.threadId,
+        input.projectId,
+        input.hostId,
+        input.engine,
+        input.model || null,
+        input.inputTokens,
+        input.cachedTokens,
+        input.outputTokens,
+        input.costUsd,
+        input.durationMs,
+        input.success ? 1 : 0,
+        now
+      );
+    return { ...input, id, createdAt: now };
+  }
+
+  getUsageAnalytics(): UsageAnalyticsSummary {
+    const rows = this.db
+      .prepare('SELECT * FROM usage_records ORDER BY created_at DESC LIMIT 500')
+      .all() as Array<Record<string, unknown>>;
+
+    const records: UsageRecord[] = rows.map((r) => ({
+      id: String(r.id),
+      threadId: String(r.thread_id),
+      projectId: String(r.project_id),
+      hostId: String(r.host_id),
+      engine: r.engine as AgentEngine,
+      model: typeof r.model === 'string' ? r.model : undefined,
+      inputTokens: Number(r.input_tokens) || 0,
+      cachedTokens: Number(r.cached_tokens) || 0,
+      outputTokens: Number(r.output_tokens) || 0,
+      costUsd: Number(r.cost_usd) || 0,
+      durationMs: Number(r.duration_ms) || 0,
+      success: Boolean(r.success),
+      createdAt: String(r.created_at),
+    }));
+
+    const byHostMap = new Map<string, { hostId: string; turns: number; costUsd: number; tokens: number; durSum: number }>();
+    const byEngineMap = new Map<string, { engine: string; turns: number; costUsd: number; tokens: number }>();
+    const byProjMap = new Map<string, { projectId: string; turns: number; costUsd: number; tokens: number }>();
+
+    let totalInput = 0;
+    let totalCached = 0;
+    let totalOutput = 0;
+    let totalCost = 0;
+    let totalDur = 0;
+
+    for (const r of records) {
+      totalInput += r.inputTokens;
+      totalCached += r.cachedTokens;
+      totalOutput += r.outputTokens;
+      totalCost += r.costUsd;
+      totalDur += r.durationMs;
+      const toks = r.inputTokens + r.cachedTokens + r.outputTokens;
+
+      const h = byHostMap.get(r.hostId) || { hostId: r.hostId, turns: 0, costUsd: 0, tokens: 0, durSum: 0 };
+      h.turns++;
+      h.costUsd += r.costUsd;
+      h.tokens += toks;
+      h.durSum += r.durationMs;
+      byHostMap.set(r.hostId, h);
+
+      const e = byEngineMap.get(r.engine) || { engine: r.engine, turns: 0, costUsd: 0, tokens: 0 };
+      e.turns++;
+      e.costUsd += r.costUsd;
+      e.tokens += toks;
+      byEngineMap.set(r.engine, e);
+
+      const p = byProjMap.get(r.projectId) || { projectId: r.projectId, turns: 0, costUsd: 0, tokens: 0 };
+      p.turns++;
+      p.costUsd += r.costUsd;
+      p.tokens += toks;
+      byProjMap.set(r.projectId, p);
+    }
+
+    return {
+      totalTurns: records.length,
+      totalInputTokens: totalInput,
+      totalCachedTokens: totalCached,
+      totalOutputTokens: totalOutput,
+      totalCostUsd: totalCost,
+      avgDurationMs: records.length > 0 ? Math.round(totalDur / records.length) : 0,
+      byHost: Array.from(byHostMap.values()).map((h) => ({
+        hostId: h.hostId,
+        turns: h.turns,
+        costUsd: h.costUsd,
+        tokens: h.tokens,
+        avgDurationMs: h.turns > 0 ? Math.round(h.durSum / h.turns) : 0,
+      })),
+      byEngine: Array.from(byEngineMap.values()),
+      byProject: Array.from(byProjMap.values()),
+      recent: records.slice(0, 30),
+    };
+  }
+
+  // --- Audit Logs ---
+  addAuditLog(input: Omit<AuditLogRecord, 'id' | 'createdAt'>): AuditLogRecord {
+    const id = `aud_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO audit_logs (id, thread_id, host_id, tool_name, summary, risk_level, decision, reasons_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.threadId,
+        input.hostId,
+        input.toolName,
+        input.summary,
+        input.riskLevel,
+        input.decision,
+        JSON.stringify(input.reasons),
+        now
+      );
+    return { ...input, id, createdAt: now };
+  }
+
+  listAuditLogs(limit = 80): AuditLogRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      threadId: String(r.thread_id),
+      hostId: String(r.host_id),
+      toolName: String(r.tool_name),
+      summary: String(r.summary),
+      riskLevel: r.risk_level as RiskLevel,
+      decision: r.decision as AuditLogRecord['decision'],
+      reasons: typeof r.reasons_json === 'string' ? (JSON.parse(r.reasons_json) as string[]) : [],
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  // --- Project Memory ---
+  listMemories(projectId: string): ProjectMemoryRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM project_memories WHERE project_id = ? ORDER BY pinned DESC, updated_at DESC')
+      .all(projectId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      category: r.category as ProjectMemoryRecord['category'],
+      title: String(r.title),
+      content: String(r.content),
+      sourceThreadId: typeof r.source_thread_id === 'string' ? r.source_thread_id : null,
+      confidence: Number(r.confidence) || 0.9,
+      pinned: Boolean(r.pinned),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  upsertMemory(input: {
+    id?: string;
+    projectId: string;
+    category: ProjectMemoryRecord['category'];
+    title: string;
+    content: string;
+    sourceThreadId?: string | null;
+    confidence?: number;
+    pinned?: boolean;
+  }): ProjectMemoryRecord {
+    const id = input.id || `mem_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO project_memories (id, project_id, category, title, content, source_thread_id, confidence, pinned, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET category = excluded.category, title = excluded.title, content = excluded.content, pinned = excluded.pinned, updated_at = excluded.updated_at`
+      )
+      .run(
+        id,
+        input.projectId,
+        input.category,
+        input.title,
+        input.content,
+        input.sourceThreadId || null,
+        input.confidence ?? 0.9,
+        input.pinned ? 1 : 0,
+        now,
+        now
+      );
+    return this.listMemories(input.projectId).find((m) => m.id === id)!;
+  }
+
+  deleteMemory(id: string): void {
+    this.db.prepare('DELETE FROM project_memories WHERE id = ?').run(id);
+  }
+
+  // --- Pipelines (Mission Control) ---
+  savePipeline(p: PipelineRunRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO pipelines (id, project_id, project_path, name, user_goal, status, steps_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET status = excluded.status, steps_json = excluded.steps_json, updated_at = excluded.updated_at`
+      )
+      .run(p.id, p.projectId, p.projectPath, p.name, p.userGoal, p.status, JSON.stringify(p.steps), p.createdAt, p.updatedAt);
+  }
+
+  listPipelines(projectId?: string): PipelineRunRecord[] {
+    const rows = (
+      projectId
+        ? this.db.prepare('SELECT * FROM pipelines WHERE project_id = ? ORDER BY updated_at DESC LIMIT 30').all(projectId)
+        : this.db.prepare('SELECT * FROM pipelines ORDER BY updated_at DESC LIMIT 30').all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      projectPath: String(r.project_path),
+      name: String(r.name),
+      userGoal: String(r.user_goal),
+      status: r.status as PipelineRunRecord['status'],
+      steps: typeof r.steps_json === 'string' ? (JSON.parse(r.steps_json) as PipelineRunStep[]) : [],
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  // --- Remote WAL runs for reconnect resilience ---
+  upsertRemoteRun(input: {
+    threadId: string;
+    hostId: string;
+    engine: string;
+    remoteLogPath: string;
+    byteOffset: number;
+    status: 'running' | 'done';
+  }): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO remote_runs (thread_id, host_id, engine, remote_log_path, byte_offset, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(thread_id) DO UPDATE SET remote_log_path = excluded.remote_log_path, byte_offset = excluded.byte_offset, status = excluded.status, updated_at = excluded.updated_at`
+      )
+      .run(input.threadId, input.hostId, input.engine, input.remoteLogPath, input.byteOffset, input.status, now);
+  }
+
+  getRemoteRun(threadId: string): {
+    threadId: string;
+    hostId: string;
+    engine: string;
+    remoteLogPath: string;
+    byteOffset: number;
+    status: string;
+  } | null {
+    const r = this.db.prepare('SELECT * FROM remote_runs WHERE thread_id = ?').get(threadId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      threadId: String(r.thread_id),
+      hostId: String(r.host_id),
+      engine: String(r.engine),
+      remoteLogPath: String(r.remote_log_path),
+      byteOffset: Number(r.byte_offset) || 0,
+      status: String(r.status),
+    };
+  }
+
+  seedDefaultRoles(defaultHostId: string): void {
+    const countRow = this.db.prepare('SELECT COUNT(*) as c FROM agent_roles').get() as { c: number };
+    if (countRow.c > 0) return;
+    const now = new Date().toISOString();
+    const defaults: Array<Omit<AgentRoleConfig, 'createdAt' | 'updatedAt'>> = [
+      {
+        id: 'role-architect',
+        slug: 'architect',
+        name: '架构师',
+        description: '负责方案拆解、接口设计与边界评估，不盲目大改代码',
+        hostId: defaultHostId,
+        engine: 'claude',
+        systemPrompt: '你现在担任系统架构师。先阅读现有代码并梳理边界条件、风险点与清晰的分步实现方案，给出简洁可落地的架构建议。',
+        permissionPolicy: 'default',
+        color: 'violet',
+      },
+      {
+        id: 'role-coder',
+        slug: 'coder',
+        name: '主力开发',
+        description: '负责直接落地功能代码与单元测试',
+        hostId: defaultHostId,
+        engine: 'claude',
+        systemPrompt: '你现在担任主力开发工程师。请直接写出整洁、类型安全、可维护的代码，补充必要单元测试并验证编译与测试通过。',
+        permissionPolicy: 'acceptEdits',
+        color: 'sky',
+      },
+      {
+        id: 'role-reviewer',
+        slug: 'reviewer',
+        name: '代码审查员',
+        description: '专门挑 Bug、安全漏洞、竞态条件和性能瓶颈',
+        hostId: defaultHostId,
+        engine: 'codex',
+        systemPrompt: '你现在担任严格的代码审查员。专注发现真实 Bug、安全隐患、边界条件、性能问题与可维护性缺陷，按严重程度排序给出精准修复建议。',
+        permissionPolicy: 'default',
+        color: 'emerald',
+      },
+      {
+        id: 'role-fast',
+        slug: 'fast',
+        name: '本机极速助手',
+        description: '在本机直接响应快速问答、文档整理与小改动（免同步）',
+        hostId: 'local',
+        engine: 'local-claude',
+        systemPrompt: '你现在担任本机极速开发助手，优先给出精炼直接的回答和最小化精准改动。',
+        permissionPolicy: 'acceptEdits',
+        color: 'amber',
+      },
+    ];
+    const stmt = this.db.prepare(
+      `INSERT INTO agent_roles (id, slug, name, description, host_id, engine, system_prompt, permission_policy, color, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const r of defaults) {
+      stmt.run(r.id, r.slug, r.name, r.description, r.hostId, r.engine, r.systemPrompt, r.permissionPolicy, r.color, now, now);
+    }
+  }
+
+  listRoles(): AgentRoleConfig[] {
+    const rows = this.db.prepare('SELECT * FROM agent_roles ORDER BY created_at ASC').all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      slug: String(r.slug),
+      name: String(r.name),
+      description: String(r.description),
+      hostId: String(r.host_id),
+      engine: r.engine as AgentEngine,
+      systemPrompt: String(r.system_prompt),
+      permissionPolicy: (r.permission_policy as PermissionPolicy) || 'acceptEdits',
+      color: (r.color as AgentRoleConfig['color']) || 'sky',
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  upsertRole(input: {
+    id?: string;
+    slug: string;
+    name: string;
+    description?: string;
+    hostId: string;
+    engine: AgentEngine;
+    systemPrompt: string;
+    permissionPolicy?: PermissionPolicy;
+    color?: AgentRoleConfig['color'];
+  }): AgentRoleConfig {
+    const id = input.id || `role_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const slug = input.slug
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    if (!slug) throw new Error('角色代号不能为空（仅支持字母、数字、下划线或连字符）');
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO agent_roles (id, slug, name, description, host_id, engine, system_prompt, permission_policy, color, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           slug = excluded.slug,
+           name = excluded.name,
+           description = excluded.description,
+           host_id = excluded.host_id,
+           engine = excluded.engine,
+           system_prompt = excluded.system_prompt,
+           permission_policy = excluded.permission_policy,
+           color = excluded.color,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        id,
+        slug,
+        input.name.trim(),
+        (input.description || '').trim(),
+        input.hostId,
+        input.engine,
+        input.systemPrompt.trim(),
+        input.permissionPolicy || 'acceptEdits',
+        input.color || 'sky',
+        now,
+        now
+      );
+    return this.listRoles().find((r) => r.id === id)!;
+  }
+
+  deleteRole(id: string): void {
+    this.db.prepare('DELETE FROM agent_roles WHERE id = ?').run(id);
   }
 
   private mapThread(r: Record<string, unknown>): ThreadRecord {

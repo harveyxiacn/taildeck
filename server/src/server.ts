@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
@@ -7,18 +8,26 @@ import websocket from '@fastify/websocket';
 import type { WsSocket } from './platform/wsTypes.js';
 import type {
   AgentEngine,
+  AgentRoleConfig,
   HostConfig,
   HostMetrics,
   PermissionPolicy,
+  PipelineStepSpec,
+  ProjectMemoryRecord,
+  SyncBackendMode,
   TailDeckConfig,
   WsServerEvent,
 } from '@taildeck/shared';
 import { sanitizeSlug } from '@taildeck/shared';
+import { AgentHarnessManager } from './agents/catalog.js';
 import { AgentDispatcher } from './agents/dispatcher.js';
+import { extractMemoriesFromThread } from './agents/memory.js';
+import { PipelineRunner } from './agents/pipeline.js';
 import { TailDeckStore } from './db/store.js';
 import { GitEngine } from './git/gitEngine.js';
 import { LocalRunner } from './hosts/localRunner.js';
 import { HostOpsManager } from './hosts/ops.js';
+import { PortForwardManager } from './hosts/portForward.js';
 import { attachSshTerminal } from './hosts/ptyTerminal.js';
 import { ConfigManager } from './platform/config.js';
 import {
@@ -26,8 +35,10 @@ import {
   checkDirectoryWritable,
   detectTailscaleIpv4,
   expandHome,
+  getAppDataDir,
   pickNativeFolder,
 } from './platform/env.js';
+import { GitNativeSyncManager } from './sync/gitNative.js';
 import { MutagenManager } from './sync/mutagen.js';
 
 function parseCookieHeader(header: string | undefined): Record<string, string> {
@@ -61,10 +72,14 @@ export async function createTailDeckServer(options: {
 } = {}): Promise<TailDeckAppContext> {
   const configManager = new ConfigManager(options.configPath);
   const store = new TailDeckStore(options.dbPath);
+  store.seedDefaultRoles(configManager.get().hosts[0]?.id || 'dev-vps');
   const mutagen = new MutagenManager();
+  const gitNative = new GitNativeSyncManager();
   const git = new GitEngine();
   const ops = new HostOpsManager();
   const runner = new LocalRunner();
+  const toolCatalog = new AgentHarnessManager();
+  const portForwards = new PortForwardManager();
 
   const wsClients = new Set<WsSocket>();
   const metricsCache = new Map<string, HostMetrics>();
@@ -107,9 +122,10 @@ export async function createTailDeckServer(options: {
     }
   };
 
-  const dispatcher = new AgentDispatcher(configManager, store, mutagen, broadcast);
+  const dispatcher = new AgentDispatcher(configManager, store, mutagen, git, gitNative, broadcast);
+  const pipelineRunner = new PipelineRunner(configManager, store, dispatcher, broadcast);
 
-  const app = Fastify({ logger: false });
+  const app = Fastify({ logger: false, bodyLimit: 15 * 1024 * 1024 });
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
     const text = typeof body === 'string' ? body.trim() : '';
     if (!text) {
@@ -205,6 +221,9 @@ export async function createTailDeckServer(options: {
       syncs,
       threads,
       templates: store.listTemplates(),
+      roles: store.listRoles(),
+      pipelines: store.listPipelines(),
+      portForwards: portForwards.list(),
       pendingApprovals: dispatcher.listPendingApprovals(),
       hostMetrics: Array.from(metricsCache.values()),
       localRuns: runner.list(),
@@ -725,8 +744,12 @@ export async function createTailDeckServer(options: {
       hostId?: string;
       engine?: AgentEngine;
       permissionPolicy?: PermissionPolicy;
+      roleId?: string;
       withGit?: boolean;
+      syncMode?: SyncBackendMode;
+      injectMemory?: boolean;
       attachments?: string[];
+      imagePaths?: string[];
     };
     return dispatcher.sendPrompt({
       threadId: id,
@@ -734,9 +757,18 @@ export async function createTailDeckServer(options: {
       overrideHostId: body.hostId,
       overrideEngine: body.engine,
       overridePolicy: body.permissionPolicy,
+      roleId: body.roleId,
       withGit: body.withGit,
+      syncMode: body.syncMode,
+      injectMemory: body.injectMemory,
       attachments: body.attachments,
+      imagePaths: body.imagePaths,
     });
+  });
+
+  app.post('/api/threads/:id/reattach', { preHandler: requireAuth }, async (req) => {
+    const { id } = req.params as { id: string };
+    return dispatcher.reattachRemoteRun(id);
   });
 
   app.post('/api/threads/:id/abort', { preHandler: requireAuth }, async (req) => {
@@ -804,6 +836,310 @@ export async function createTailDeckServer(options: {
   app.post('/api/runs/:id/stop', { preHandler: requireAuth }, async (req) => {
     const { id } = req.params as { id: string };
     return { stopped: runner.stop(id) };
+  });
+
+  // --- v0.2 User-Defined Agent Roles ---
+  app.get('/api/roles', { preHandler: requireAuth }, async () => ({
+    roles: store.listRoles(),
+  }));
+
+  app.post('/api/roles', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as Partial<AgentRoleConfig>;
+    if (!body.slug?.trim() || !body.name?.trim() || !body.engine || !body.systemPrompt?.trim()) {
+      return reply.code(400).send({ error: '角色代号、名称、引擎与系统提示词不能为空' });
+    }
+    const role = store.upsertRole({
+      id: body.id,
+      slug: body.slug,
+      name: body.name,
+      description: body.description,
+      hostId: body.engine === 'local-claude' ? 'local' : body.hostId || configManager.get().hosts[0]?.id || 'local',
+      engine: body.engine,
+      systemPrompt: body.systemPrompt,
+      permissionPolicy: body.permissionPolicy || 'acceptEdits',
+      color: body.color || 'sky',
+    });
+    return { role, roles: store.listRoles() };
+  });
+
+  app.delete('/api/roles/:id', { preHandler: requireAuth }, async (req) => {
+    const { id } = req.params as { id: string };
+    store.deleteRole(id);
+    return { roles: store.listRoles() };
+  });
+
+  // --- v0.2 Agent & Harness Scanner / Installer / Upgrade Center ---
+  app.get('/api/tools/catalog', { preHandler: requireAuth }, async () => ({
+    catalog: toolCatalog.getCatalog(),
+  }));
+
+  app.get('/api/tools/scan', { preHandler: requireAuth }, async (req, reply) => {
+    const { target, checkUpdates } = req.query as { target?: string; checkUpdates?: string };
+    const wantUpdates = checkUpdates === '1' || checkUpdates === 'true';
+    const t = (target || 'local').trim();
+    if (t === 'local') {
+      return { result: await toolCatalog.scanLocal(wantUpdates) };
+    }
+    if (t === 'all') {
+      const hosts = configManager.get().hosts;
+      const results = await Promise.all([
+        toolCatalog.scanLocal(wantUpdates),
+        ...hosts.map((h) => toolCatalog.scanRemoteHost(h, wantUpdates)),
+      ]);
+      return { results };
+    }
+    const host = configManager.get().hosts.find((h) => h.id === t);
+    if (!host) return reply.code(404).send({ error: `找不到目标主机: ${t}` });
+    return { result: await toolCatalog.scanRemoteHost(host, wantUpdates) };
+  });
+
+  app.post('/api/tools/action', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { targetId?: string; toolId?: string; action?: 'install' | 'upgrade' };
+    if (!body.toolId || (body.action !== 'install' && body.action !== 'upgrade')) {
+      return reply.code(400).send({ error: '缺少 toolId 或非法 action（仅支持 install / upgrade）' });
+    }
+    const targetId = body.targetId || 'local';
+    if (targetId === 'local') {
+      return toolCatalog.installOrUpgrade('local', body.toolId, body.action);
+    }
+    const host = configManager.get().hosts.find((h) => h.id === targetId);
+    if (!host) return reply.code(404).send({ error: `找不到主机: ${targetId}` });
+    return toolCatalog.installOrUpgrade(host, body.toolId, body.action);
+  });
+
+  // --- v0.2 Checkpoint Timeline ---
+  app.get('/api/checkpoints', { preHandler: requireAuth }, async (req) => {
+    const { projectId, threadId } = req.query as { projectId?: string; threadId?: string };
+    return { checkpoints: store.listCheckpoints({ projectId, threadId }) };
+  });
+
+  app.post('/api/checkpoints', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { projectId?: string; threadId?: string; label?: string; worktreePath?: string };
+    if (!body.projectId) return reply.code(400).send({ error: '缺少 projectId' });
+    const { project, cwd } = await resolveProjectCwd(body.projectId, body.worktreePath);
+    const label = body.label?.trim() || '手动快照';
+    const snap = await git.createCheckpointSnapshot(cwd, label);
+    if (!snap) return reply.code(400).send({ error: '该目录不是 Git 仓库，无法创建快照' });
+    const checkpoint = store.addCheckpoint({
+      threadId: body.threadId || 'manual',
+      projectId: project.id,
+      projectPath: cwd,
+      label,
+      gitRef: snap.gitRef,
+      commitSha: snap.commitSha,
+      branch: snap.branch,
+      dirtyCount: snap.dirtyCount,
+    });
+    broadcast({ type: 'checkpoint_created', checkpoint });
+    return { checkpoint };
+  });
+
+  app.post('/api/checkpoints/:id/restore', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const cp = store.getCheckpoint(id);
+    if (!cp) return reply.code(404).send({ error: 'Checkpoint 不存在' });
+    await git.restoreCheckpoint(cp.projectPath, cp.commitSha);
+    invalidateProjectCache();
+    return { ok: true, checkpoint: cp };
+  });
+
+  app.post('/api/checkpoints/:id/fork', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body || {}) as { slug?: string; hostId?: string };
+    const cp = store.getCheckpoint(id);
+    if (!cp) return reply.code(404).send({ error: 'Checkpoint 不存在' });
+    const project = await findProjectById(cp.projectId);
+    const slug = body.slug?.trim() || `fork-${cp.commitSha.slice(0, 6)}`;
+    const wt = await git.forkCheckpointToWorktree(project.localPath, cp.commitSha, slug);
+    const hostId = body.hostId || configManager.get().hosts[0]?.id || 'local';
+    const host = configManager.get().hosts.find((h) => h.id === hostId);
+    const thread = store.createThread({
+      projectId: project.id,
+      projectPath: wt.path,
+      worktreeSlug: wt.slug,
+      title: `Fork · ${cp.label}`.slice(0, 48),
+      hostId: host ? host.id : 'local',
+      engine: host ? host.defaultEngine : 'local-claude',
+      permissionPolicy: host?.role === 'prod' ? 'host-approve' : 'acceptEdits',
+    });
+    invalidateProjectCache();
+    broadcast({ type: 'thread_updated', thread });
+    return { worktree: wt, thread };
+  });
+
+  // --- v0.2 Usage Analytics & Audit Logs ---
+  app.get('/api/analytics/usage', { preHandler: requireAuth }, async () => ({
+    analytics: store.getUsageAnalytics(),
+  }));
+
+  app.get('/api/audit', { preHandler: requireAuth }, async (req) => {
+    const { limit } = req.query as { limit?: string };
+    return { logs: store.listAuditLogs(limit ? Number(limit) : 80) };
+  });
+
+  // --- v0.2 Project Memory ---
+  app.get('/api/projects/:id/memories', { preHandler: requireAuth }, async (req) => {
+    const { id } = req.params as { id: string };
+    return { memories: store.listMemories(id) };
+  });
+
+  app.post('/api/projects/:id/memories', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body || {}) as Partial<ProjectMemoryRecord>;
+    if (!body.title?.trim() || !body.content?.trim()) {
+      return reply.code(400).send({ error: '记忆标题和内容不能为空' });
+    }
+    const memory = store.upsertMemory({
+      id: body.id,
+      projectId: id,
+      category: body.category || 'decision',
+      title: body.title.trim(),
+      content: body.content.trim(),
+      sourceThreadId: body.sourceThreadId || null,
+      confidence: body.confidence ?? 0.95,
+      pinned: Boolean(body.pinned),
+    });
+    return { memory, memories: store.listMemories(id) };
+  });
+
+  app.delete('/api/memories/:id', { preHandler: requireAuth }, async (req) => {
+    const { id } = req.params as { id: string };
+    store.deleteMemory(id);
+    return { ok: true };
+  });
+
+  app.post('/api/projects/:id/memories/extract', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body || {}) as { threadId?: string };
+    if (!body.threadId) return reply.code(400).send({ error: '缺少 threadId' });
+    const res = await extractMemoriesFromThread(store, body.threadId);
+    return { ...res, memories: store.listMemories(id) };
+  });
+
+  app.post('/api/projects/:id/memories/export-md', { preHandler: requireAuth }, async (req) => {
+    const { id } = req.params as { id: string };
+    const project = await findProjectById(id);
+    const memories = store.listMemories(id);
+    const filePath = git.writeMemoriesMarkdown(project.localPath, memories);
+    return { filePath, count: memories.length };
+  });
+
+  // --- v0.2 Mission Control Pipelines ---
+  app.get('/api/pipelines', { preHandler: requireAuth }, async (req) => {
+    const { projectId } = req.query as { projectId?: string };
+    return { pipelines: store.listPipelines(projectId) };
+  });
+
+  app.post('/api/pipelines/run', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as {
+      projectId?: string;
+      worktreePath?: string;
+      name?: string;
+      userGoal?: string;
+      steps?: PipelineStepSpec[];
+      injectMemory?: boolean;
+    };
+    if (!body.projectId || !body.userGoal?.trim() || !Array.isArray(body.steps) || body.steps.length === 0) {
+      return reply.code(400).send({ error: '需要提供 projectId、任务目标 userGoal 和至少 1 个执行步骤' });
+    }
+    const { project, cwd } = await resolveProjectCwd(body.projectId, body.worktreePath);
+    const pipeline = pipelineRunner.start({
+      projectId: project.id,
+      projectPath: cwd,
+      name: body.name || '多 Agent 协作流水线',
+      userGoal: body.userGoal,
+      steps: body.steps,
+      injectMemory: body.injectMemory,
+    });
+    return { pipeline };
+  });
+
+  app.post('/api/pipelines/:id/abort', { preHandler: requireAuth }, async (req) => {
+    const { id } = req.params as { id: string };
+    return { aborted: pipelineRunner.abort(id) };
+  });
+
+  // --- v0.2 Port Forward Manager ---
+  app.get('/api/ports', { preHandler: requireAuth }, async () => ({
+    forwards: portForwards.list(),
+  }));
+
+  app.post('/api/ports/start', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { hostId?: string; remotePort?: number; localPort?: number };
+    const host = configManager.get().hosts.find((h) => h.id === body.hostId);
+    if (!host) return reply.code(404).send({ error: '主机不存在' });
+    if (!body.remotePort) return reply.code(400).send({ error: '缺少 remotePort' });
+    const forward = portForwards.start(host, Number(body.remotePort), body.localPort ? Number(body.localPort) : undefined, (forwards) => {
+      broadcast({ type: 'port_forwards_updated', forwards });
+    });
+    return { forward, forwards: portForwards.list() };
+  });
+
+  app.delete('/api/ports/:id', { preHandler: requireAuth }, async (req) => {
+    const { id } = req.params as { id: string };
+    portForwards.stop(id, (forwards) => {
+      broadcast({ type: 'port_forwards_updated', forwards });
+    });
+    return { forwards: portForwards.list() };
+  });
+
+  // --- v0.2 Image Upload (Screenshot Paste-to-VPS) ---
+  app.post('/api/projects/:id/upload-image', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { filename?: string; mimeType?: string; base64?: string };
+    if (!body.base64) return reply.code(400).send({ error: '缺少图片内容' });
+    const rawB64 = body.base64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+    const buf = Buffer.from(rawB64, 'base64');
+    if (buf.length === 0 || buf.length > 10 * 1024 * 1024) {
+      return reply.code(400).send({ error: '图片大小须在 1B ~ 10MB 之间' });
+    }
+    const ext =
+      body.mimeType === 'image/jpeg'
+        ? '.jpg'
+        : body.mimeType === 'image/webp'
+          ? '.webp'
+          : body.mimeType === 'image/gif'
+            ? '.gif'
+            : '.png';
+    const uploadsDir = path.join(getAppDataDir(), 'uploads');
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    const baseName = sanitizeSlug(path.basename(body.filename || 'screenshot', path.extname(body.filename || '')));
+    const fileName = `${Date.now()}-${crypto.randomUUID().slice(0, 6)}-${baseName}${ext}`;
+    const fullPath = path.join(uploadsDir, fileName);
+    fs.writeFileSync(fullPath, buf);
+    return { path: fullPath, fileName, size: buf.length };
+  });
+
+  // --- v0.2 Git-Native Sync Manual Triggers ---
+  app.post('/api/syncs/git-native/push', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { projectId?: string; hostId?: string; worktreePath?: string; worktreeSlug?: string };
+    if (!body.projectId || !body.hostId) return reply.code(400).send({ error: '缺少 projectId 或 hostId' });
+    const host = configManager.get().hosts.find((h) => h.id === body.hostId);
+    if (!host) return reply.code(404).send({ error: '主机不存在' });
+    const { project, cwd } = await resolveProjectCwd(body.projectId, body.worktreePath);
+    return gitNative.pushSnapshot({
+      localPath: cwd,
+      host,
+      workstationId: configManager.get().workstationId,
+      projectSlug: project.name,
+      worktreeSlug: body.worktreeSlug,
+    });
+  });
+
+  app.post('/api/syncs/git-native/pull', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { projectId?: string; hostId?: string; worktreePath?: string; worktreeSlug?: string };
+    if (!body.projectId || !body.hostId) return reply.code(400).send({ error: '缺少 projectId 或 hostId' });
+    const host = configManager.get().hosts.find((h) => h.id === body.hostId);
+    if (!host) return reply.code(404).send({ error: '主机不存在' });
+    const { project, cwd } = await resolveProjectCwd(body.projectId, body.worktreePath);
+    const res = await gitNative.pullPatchBack({
+      localPath: cwd,
+      host,
+      workstationId: configManager.get().workstationId,
+      projectSlug: project.name,
+      worktreeSlug: body.worktreeSlug,
+    });
+    invalidateProjectCache();
+    return res;
   });
 
   // Main live WebSocket event bus
@@ -888,6 +1224,7 @@ export async function createTailDeckServer(options: {
     runner,
     dispatcher,
     close: async () => {
+      portForwards.stopAll();
       for (const c of wsClients) {
         try {
           c.close();

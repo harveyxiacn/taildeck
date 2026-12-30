@@ -2,13 +2,17 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AtSign,
   Check,
+  ExternalLink,
   FileCode2,
   FileText,
   FolderTree,
   GitBranch,
   GitCommit,
+  GitFork,
   GitMerge,
   GitPullRequestDraft,
+  History,
+  Network,
   Play,
   Plus,
   RefreshCw,
@@ -21,22 +25,30 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import type {
+  CheckpointRecord,
   GitDiffFile,
   GitStatusPayload,
   HostConfig,
   LocalRunInfo,
+  PortForwardInfo,
   ProjectFileEntry,
   ProjectInfo,
+  ThreadRecord,
 } from '@taildeck/shared';
 import { api } from '../api';
 
 interface GitPanelProps {
   project: ProjectInfo;
   activeWorktreePath?: string;
+  activeThreadId?: string | null;
   hosts: HostConfig[];
   localRuns: Array<LocalRunInfo & { output: string }>;
+  portForwards: PortForwardInfo[];
+  detectedPorts: Array<{ hostId: string; port: number }>;
   focusFile?: string | null;
   onAttachFile?: (filePath: string) => void;
+  onPortForwardsChanged: (forwards: PortForwardInfo[]) => void;
+  onForkedThread?: (thread: ThreadRecord, wtPath: string, wtSlug: string) => void;
   onSelectWorktree: (wtPath: string | undefined, wtSlug: string | undefined) => void;
   onRefreshProjects: () => Promise<void>;
   onToast: (msg: string, level?: 'info' | 'success' | 'error') => void;
@@ -46,16 +58,21 @@ interface GitPanelProps {
 export const GitPanel: React.FC<GitPanelProps> = ({
   project,
   activeWorktreePath,
+  activeThreadId,
   hosts,
   localRuns,
+  portForwards,
+  detectedPorts,
   focusFile,
   onAttachFile,
+  onPortForwardsChanged,
+  onForkedThread,
   onSelectWorktree,
   onRefreshProjects,
   onToast,
   refreshTrigger,
 }) => {
-  const [tab, setTab] = useState<'diff' | 'files' | 'worktrees' | 'runner' | 'rules'>('diff');
+  const [tab, setTab] = useState<'diff' | 'files' | 'checkpoints' | 'worktrees' | 'ports' | 'runner' | 'rules'>('diff');
   const [status, setStatus] = useState<GitStatusPayload | null>(null);
   const [diffs, setDiffs] = useState<GitDiffFile[]>([]);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
@@ -63,6 +80,15 @@ export const GitPanel: React.FC<GitPanelProps> = ({
   const [generatingCommit, setGeneratingCommit] = useState(false);
   const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
   const [busy, setBusy] = useState(false);
+
+  // Checkpoints timeline state
+  const [checkpoints, setCheckpoints] = useState<CheckpointRecord[]>([]);
+  const [cpLabel, setCpLabel] = useState('');
+
+  // Port forward state
+  const [pfHostId, setPfHostId] = useState(hosts[0]?.id || '');
+  const [pfRemotePort, setPfRemotePort] = useState('3000');
+  const [pfLocalPort, setPfLocalPort] = useState('');
 
   // Files browser state
   const [fileQuery, setFileQuery] = useState('');
@@ -162,6 +188,27 @@ export const GitPanel: React.FC<GitPanelProps> = ({
       .catch(() => setProjectFiles([]));
   }, [tab, project.id, fileQuery, activeWorktreePath, refreshTrigger]);
 
+  const loadCheckpoints = useCallback(async () => {
+    try {
+      const res = await api.listCheckpoints({ projectId: project.id });
+      setCheckpoints(res.checkpoints);
+    } catch {
+      setCheckpoints([]);
+    }
+  }, [project.id]);
+
+  useEffect(() => {
+    if (tab === 'checkpoints') {
+      void loadCheckpoints();
+    }
+  }, [tab, loadCheckpoints, refreshTrigger]);
+
+  useEffect(() => {
+    if (!pfHostId && hosts[0]?.id) {
+      setPfHostId(hosts[0].id);
+    }
+  }, [hosts, pfHostId]);
+
   useEffect(() => {
     if (tab !== 'rules') return;
     api
@@ -213,7 +260,9 @@ export const GitPanel: React.FC<GitPanelProps> = ({
           {[
             { id: 'diff', label: 'Diff', icon: GitCommit },
             { id: 'files', label: '文件', icon: FolderTree },
+            { id: 'checkpoints', label: '时间轴', icon: History },
             { id: 'worktrees', label: 'Worktree', icon: GitBranch },
+            { id: 'ports', label: '端口', icon: Network },
             { id: 'runner', label: '运行', icon: Play },
             { id: 'rules', label: '规则', icon: FileCode2 },
           ].map((item) => {
@@ -605,6 +654,103 @@ export const GitPanel: React.FC<GitPanelProps> = ({
         </div>
       )}
 
+      {/* TAB 2.5: CHECKPOINT TIMELINE */}
+      {tab === 'checkpoints' && (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 text-xs">
+          <div className="rounded-lg border border-slate-800 bg-[#101725] p-3">
+            <div className="mb-1.5 flex items-center gap-1.5 font-medium text-slate-100">
+              <History className="h-4 w-4 text-sky-400" />
+              零污染时间轴快照（每轮 Agent 执行前自动备份）
+            </div>
+            <p className="mb-2 text-[11px] text-slate-400">
+              快照存储在本地隐藏 ref（<code className="text-sky-300">refs/taildeck/checkpoints/*</code>），不污染 Git 历史，随时一键无损回滚或 Fork 新实验分支。
+            </p>
+            <div className="flex gap-2">
+              <input
+                value={cpLabel}
+                onChange={(e) => setCpLabel(e.target.value)}
+                placeholder="手动快照备注（如：重构前基线）"
+                className="flex-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100 focus:border-sky-500 focus:outline-none"
+              />
+              <button
+                disabled={busy || !project.isGit}
+                onClick={() =>
+                  void runGitAction(async () => {
+                    await api.createCheckpoint({
+                      projectId: project.id,
+                      threadId: activeThreadId || undefined,
+                      label: cpLabel.trim() || '手动快照',
+                      worktreePath: activeWorktreePath,
+                    });
+                    setCpLabel('');
+                    await loadCheckpoints();
+                  }, '已创建 Checkpoint 快照')
+                }
+                className="inline-flex items-center gap-1 rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                打快照
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            {checkpoints.length === 0 ? (
+              <div className="rounded border border-dashed border-slate-800 p-4 text-slate-500">
+                暂无快照。发送任意 Agent 任务或点击「打快照」后将在此出现时间轴记录。
+              </div>
+            ) : (
+              checkpoints.map((cp) => (
+                <div key={cp.id} className="rounded-lg border border-slate-800 bg-[#101725] p-2.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-medium text-slate-100">{cp.label}</div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                        <span className="text-sky-400">{cp.commitSha.slice(0, 8)}</span>
+                        <span>· {cp.branch}</span>
+                        <span>· {cp.dirtyCount} 改动</span>
+                        <span>· {new Date(cp.createdAt).toLocaleString()}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    <button
+                      disabled={busy}
+                      onClick={() => {
+                        if (!window.confirm(`确认将工作区回滚到快照「${cp.label}」(${cp.commitSha.slice(0, 8)})？当前未保存修改将被覆盖。`)) {
+                          return;
+                        }
+                        void runGitAction(
+                          () => api.restoreCheckpoint(cp.id),
+                          `已一键回滚工作区至 ${cp.commitSha.slice(0, 8)}`
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 rounded bg-amber-600/85 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-500"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      一键回滚
+                    </button>
+                    <button
+                      disabled={busy}
+                      onClick={() =>
+                        void runGitAction(async () => {
+                          const res = await api.forkCheckpoint(cp.id, { hostId: hosts[0]?.id });
+                          onForkedThread?.(res.thread, res.worktree.path, res.worktree.slug);
+                        }, '已从该快照 Fork 新 Worktree 与并行会话')
+                      }
+                      className="inline-flex items-center gap-1 rounded bg-indigo-600/85 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-indigo-500"
+                    >
+                      <GitFork className="h-3 w-3" />
+                      Fork 新分支
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
       {/* TAB 3: PARALLEL WORKTREES */}
       {tab === 'worktrees' && (
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 text-xs">
@@ -726,6 +872,140 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3.5: PORT FORWARD MANAGER */}
+      {tab === 'ports' && (
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 text-xs">
+          {detectedPorts.length > 0 && (
+            <div className="rounded-lg border border-emerald-500/35 bg-emerald-950/25 p-2.5">
+              <div className="mb-1.5 font-medium text-emerald-300">自动发现的远端监听端口</div>
+              <div className="flex flex-wrap gap-1.5">
+                {detectedPorts.map((dp) => (
+                  <button
+                    key={`${dp.hostId}-${dp.port}`}
+                    onClick={async () => {
+                      try {
+                        const res = await api.startPortForward({ hostId: dp.hostId, remotePort: dp.port });
+                        onPortForwardsChanged(res.forwards);
+                        onToast(`已转发 ${dp.hostId}:${dp.port} → ${res.forward.url}`, 'success');
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : '转发失败', 'error');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded bg-emerald-600/80 px-2 py-1 font-mono text-[11px] text-white hover:bg-emerald-500"
+                  >
+                    <Network className="h-3 w-3" />
+                    映射 {dp.hostId.replace('oracle-', '')}:{dp.port}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-lg border border-slate-800 bg-[#101725] p-3">
+            <div className="mb-2 flex items-center gap-1.5 font-medium text-slate-100">
+              <Network className="h-4 w-4 text-sky-400" />
+              新建 VPS SSH 本地端口转发（直连 Tailscale 内网）
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={pfHostId}
+                onChange={(e) => setPfHostId(e.target.value)}
+                className="col-span-2 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-200"
+              >
+                {hosts.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.label} ({h.sshHost})
+                  </option>
+                ))}
+              </select>
+              <input
+                value={pfRemotePort}
+                onChange={(e) => setPfRemotePort(e.target.value)}
+                placeholder="远端端口 (如 3000)"
+                className="rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100"
+              />
+              <input
+                value={pfLocalPort}
+                onChange={(e) => setPfLocalPort(e.target.value)}
+                placeholder="本地端口 (默认同远端)"
+                className="rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100"
+              />
+            </div>
+            <button
+              disabled={!pfHostId || !pfRemotePort.trim()}
+              onClick={async () => {
+                try {
+                  const res = await api.startPortForward({
+                    hostId: pfHostId,
+                    remotePort: Number(pfRemotePort),
+                    localPort: pfLocalPort.trim() ? Number(pfLocalPort) : undefined,
+                  });
+                  onPortForwardsChanged(res.forwards);
+                  onToast(`端口已转发至 ${res.forward.url}`, 'success');
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : '启动端口转发失败', 'error');
+                }
+              }}
+              className="mt-2 inline-flex w-full items-center justify-center gap-1 rounded bg-sky-600 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-40"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              建立本地预览隧道
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {portForwards.length === 0 ? (
+              <div className="rounded border border-dashed border-slate-800 p-4 text-slate-500">
+                暂无活跃端口转发。在 VPS 启动 dev server 后，可在此一键映射到本地浏览器预览。
+              </div>
+            ) : (
+              portForwards.map((pf) => (
+                <div key={pf.id} className="rounded-lg border border-slate-800 bg-[#101725] p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-mono text-slate-100">
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            pf.status === 'running' ? 'bg-emerald-400' : 'bg-rose-400'
+                          }`}
+                        />
+                        <span>127.0.0.1:{pf.localPort}</span>
+                        <span className="text-slate-500">→</span>
+                        <span className="text-sky-300">
+                          {pf.hostId}:{pf.remotePort}
+                        </span>
+                      </div>
+                      {pf.error && <div className="mt-1 text-[10px] text-rose-300">{pf.error}</div>}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <a
+                        href={pf.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded bg-emerald-600/80 px-2 py-1 text-[11px] text-white hover:bg-emerald-500"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        预览
+                      </a>
+                      <button
+                        onClick={async () => {
+                          const res = await api.stopPortForward(pf.id);
+                          onPortForwardsChanged(res.forwards);
+                        }}
+                        className="rounded bg-rose-950/80 p-1 text-rose-300 hover:bg-rose-700"
+                        title="停止端口转发"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         </div>
       )}

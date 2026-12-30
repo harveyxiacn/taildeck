@@ -4,18 +4,22 @@ import {
   ArrowDown,
   BookMarked,
   Bot,
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
   Cloud,
   Command,
   Copy,
+  Cpu,
   Download,
   FileCode2,
   FolderGit2,
   GitBranch,
   HardDrive,
+  Image as ImageIcon,
   Laptop,
+  Layers,
   Lock,
   MessageSquare,
   PanelLeftClose,
@@ -26,6 +30,7 @@ import {
   Pin,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldCheck,
@@ -38,15 +43,19 @@ import {
 } from 'lucide-react';
 import type {
   AgentEngine,
+  AgentRoleConfig,
   HostMetrics,
   LocalRunInfo,
   MessageRecord,
   PendingApproval,
   PermissionPolicy,
+  PipelineRunRecord,
+  PortForwardInfo,
   ProjectFileEntry,
   ProjectInfo,
   PromptTemplate,
   SearchHit,
+  SyncBackendMode,
   SyncSessionInfo,
   ThreadRecord,
   WsServerEvent,
@@ -65,6 +74,10 @@ const NewProjectModal = lazy(() =>
   import('./components/NewProjectModal').then((m) => ({ default: m.NewProjectModal }))
 );
 const CommandPalette = lazy(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
+const AgentHubModal = lazy(() => import('./components/AgentHubModal').then((m) => ({ default: m.AgentHubModal })));
+const MissionControlModal = lazy(() =>
+  import('./components/MissionControlModal').then((m) => ({ default: m.MissionControlModal }))
+);
 
 interface Toast {
   id: number;
@@ -74,13 +87,38 @@ interface Toast {
 }
 
 interface MentionOption {
-  kind: 'agent' | 'file';
+  kind: 'role' | 'agent' | 'file';
   label: string;
   insertText: string;
   detail: string;
+  roleId?: string;
   hostId?: string;
   engine?: AgentEngine;
+  permissionPolicy?: PermissionPolicy;
 }
+
+const ROLE_CHIP_STYLES: Record<AgentRoleConfig['color'], { active: string; idle: string }> = {
+  sky: {
+    active: 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/70',
+    idle: 'bg-slate-900 text-sky-300/80 hover:bg-slate-800',
+  },
+  emerald: {
+    active: 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/70',
+    idle: 'bg-slate-900 text-emerald-300/80 hover:bg-slate-800',
+  },
+  amber: {
+    active: 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/70',
+    idle: 'bg-slate-900 text-amber-300/80 hover:bg-slate-800',
+  },
+  violet: {
+    active: 'bg-violet-500/25 text-violet-200 ring-1 ring-violet-400/70',
+    idle: 'bg-slate-900 text-violet-300/80 hover:bg-slate-800',
+  },
+  rose: {
+    active: 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/70',
+    idle: 'bg-slate-900 text-rose-300/80 hover:bg-slate-800',
+  },
+};
 
 function upsertThread(list: ThreadRecord[], thread: ThreadRecord): ThreadRecord[] {
   const exists = list.some((t) => t.id === thread.id);
@@ -106,13 +144,21 @@ const MessageItem = memo(function MessageItem({
 }) {
   if (m.role === 'user') {
     const attachments = Array.isArray(m.meta?.attachments) ? (m.meta?.attachments as string[]) : [];
+    const images = Array.isArray(m.meta?.images) ? (m.meta?.images as string[]) : [];
     return (
       <div className="flex justify-end">
         <div className="max-w-[85%] rounded-2xl rounded-br-sm border border-sky-500/30 bg-sky-600/20 px-3.5 py-2.5 text-sm text-slate-100">
           {Boolean(m.meta?.mention) && (
-            <div className="mb-1 font-mono text-[10px] text-sky-300">{String(m.meta?.mention)}</div>
+            <div className="mb-1 flex items-center gap-1.5 font-mono text-[10px] text-sky-300">
+              <span>{String(m.meta?.mention)}</span>
+              {Boolean(m.meta?.roleName) && (
+                <span className="rounded bg-violet-500/25 px-1.5 py-0.2 text-violet-200">
+                  {String(m.meta?.roleName)}
+                </span>
+              )}
+            </div>
           )}
-          {attachments.length > 0 && (
+          {(attachments.length > 0 || images.length > 0) && (
             <div className="mb-1.5 flex flex-wrap gap-1">
               {attachments.map((f) => (
                 <button
@@ -123,6 +169,15 @@ const MessageItem = memo(function MessageItem({
                   <FileCode2 className="h-2.5 w-2.5" />
                   {f}
                 </button>
+              ))}
+              {images.map((img) => (
+                <span
+                  key={img}
+                  className="inline-flex items-center gap-1 rounded bg-indigo-500/25 px-1.5 py-0.5 font-mono text-[10px] text-indigo-200"
+                >
+                  <ImageIcon className="h-2.5 w-2.5" />
+                  {img}
+                </span>
               ))}
             </div>
           )}
@@ -214,6 +269,10 @@ export default function App() {
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
   const [metrics, setMetrics] = useState<HostMetrics[]>([]);
   const [templates, setTemplates] = useState<PromptTemplate[]>([]);
+  const [roles, setRoles] = useState<AgentRoleConfig[]>([]);
+  const [pipelines, setPipelines] = useState<PipelineRunRecord[]>([]);
+  const [portForwards, setPortForwards] = useState<PortForwardInfo[]>([]);
+  const [detectedPorts, setDetectedPorts] = useState<Array<{ hostId: string; port: number }>>([]);
   const [localRuns, setLocalRuns] = useState<Array<LocalRunInfo & { output: string }>>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
 
@@ -230,6 +289,10 @@ export default function App() {
   const [opsOpen, setOpsOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [agentHubOpen, setAgentHubOpen] = useState(false);
+  const [agentHubTab, setAgentHubTab] = useState<'tools' | 'roles' | 'analytics'>('tools');
+  const [missionOpen, setMissionOpen] = useState(false);
+  const [missionTab, setMissionTab] = useState<'pipelines' | 'memory'>('pipelines');
   const [creatingThread, setCreatingThread] = useState(false);
 
   // Resizable & collapsible desktop panes
@@ -242,18 +305,23 @@ export default function App() {
   const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
 
-  // Composer state + @ autocomplete + file attachments
+  // Composer state + @ autocomplete + file & image attachments + roles + sync mode
   const [prompt, setPrompt] = useState('');
   const [attachments, setAttachments] = useState<string[]>([]);
+  const [attachedImages, setAttachedImages] = useState<Array<{ path: string; fileName: string; previewUrl: string }>>([]);
   const [selectedHostId, setSelectedHostId] = useState('');
   const [selectedEngine, setSelectedEngine] = useState<AgentEngine>('claude');
+  const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
   const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('acceptEdits');
+  const [syncMode, setSyncMode] = useState<SyncBackendMode>('mutagen');
+  const [injectMemory, setInjectMemory] = useState(true);
   const [withGitSync, setWithGitSync] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
   const [newTplName, setNewTplName] = useState('');
   const [projectFilesCache, setProjectFilesCache] = useState<ProjectFileEntry[]>([]);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   // Right panel file focus
   const [focusFile, setFocusFile] = useState<string | null>(null);
@@ -294,6 +362,9 @@ export default function App() {
       setSyncs(data.syncs);
       setThreads(data.threads);
       setTemplates(data.templates);
+      setRoles(data.roles || []);
+      setPipelines(data.pipelines || []);
+      setPortForwards(data.portForwards || []);
       setMetrics(data.hostMetrics);
       setPendingApprovals(data.pendingApprovals);
       setLocalRuns(data.localRuns);
@@ -403,6 +474,24 @@ export default function App() {
             setLocalRuns((prev) =>
               prev.map((r) => (r.id === event.runId ? { ...r, status: 'exited', exitCode: event.exitCode } : r))
             );
+          } else if (event.type === 'pipeline_updated') {
+            setPipelines((prev) => {
+              const exists = prev.some((p) => p.id === event.pipeline.id);
+              return exists
+                ? prev.map((p) => (p.id === event.pipeline.id ? event.pipeline : p))
+                : [event.pipeline, ...prev];
+            });
+          } else if (event.type === 'port_forwards_updated') {
+            setPortForwards(event.forwards);
+          } else if (event.type === 'checkpoint_created') {
+            setGitRefreshTrigger((n) => n + 1);
+          } else if (event.type === 'detected_port') {
+            setDetectedPorts((prev) =>
+              prev.some((d) => d.hostId === event.hostId && d.port === event.port)
+                ? prev
+                : [...prev, { hostId: event.hostId, port: event.port }]
+            );
+            toast(`检测到 ${event.hostId} 监听端口 ${event.port}，可在右侧「端口」面板一键预览`, 'info');
           } else if (event.type === 'notification') {
             toast(`${event.title}: ${event.body}`, event.level === 'error' ? 'error' : 'success');
             if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
@@ -611,11 +700,27 @@ export default function App() {
     window.addEventListener('pointerup', onUp);
   };
 
-  // @ Autocomplete candidates (remote hosts × engines + @local-claude + project files)
+  // @ Autocomplete candidates (User-Defined Roles -> remote hosts × engines -> @local-claude -> project files)
   const mentionOptions = useMemo<MentionOption[]>(() => {
     if (mentionQuery === null || !boot) return [];
     const q = mentionQuery.toLowerCase();
     const list: MentionOption[] = [];
+
+    for (const r of roles) {
+      const tag = `@${r.slug}`;
+      if (!q || tag.toLowerCase().includes(q) || r.name.toLowerCase().includes(q) || r.description.toLowerCase().includes(q)) {
+        list.push({
+          kind: 'role',
+          label: `${tag} · ${r.name}`,
+          insertText: `${tag} `,
+          detail: `${r.hostId === 'local' ? '本机' : r.hostId}/${r.engine} · 自定义角色`,
+          roleId: r.id,
+          hostId: r.hostId,
+          engine: r.engine,
+          permissionPolicy: r.permissionPolicy,
+        });
+      }
+    }
 
     for (const h of boot.config.hosts) {
       for (const eng of ['claude', 'codex'] as const) {
@@ -658,8 +763,8 @@ export default function App() {
         detail: '引用文件到上下文',
       });
     }
-    return list.slice(0, 14);
-  }, [mentionQuery, boot, projectFilesCache]);
+    return list.slice(0, 16);
+  }, [mentionQuery, boot, roles, projectFilesCache]);
 
   const handlePromptChange = (val: string) => {
     setPrompt(val);
@@ -682,10 +787,16 @@ export default function App() {
     const after = prompt.slice(caret);
     const replacedBefore = before.replace(/(?:^|\s)@([^\s@]*)$/, (full) => {
       const prefix = full.startsWith(' ') || full.startsWith('\n') ? full[0] : '';
-      return opt.kind === 'agent' ? `${prefix}${opt.insertText}` : prefix;
+      return opt.kind === 'file' ? prefix : `${prefix}${opt.insertText}`;
     });
 
-    if (opt.kind === 'agent' && opt.engine) {
+    if (opt.kind === 'role' && opt.roleId && opt.engine) {
+      setSelectedRoleId(opt.roleId);
+      setSelectedEngine(opt.engine);
+      if (opt.engine !== 'local-claude' && opt.hostId) setSelectedHostId(opt.hostId);
+      if (opt.permissionPolicy) setPermissionPolicy(opt.permissionPolicy);
+    } else if (opt.kind === 'agent' && opt.engine) {
+      setSelectedRoleId(null);
       if (opt.engine === 'local-claude') {
         setSelectedEngine('local-claude');
       } else if (opt.hostId) {
@@ -700,6 +811,33 @@ export default function App() {
     setMentionQuery(null);
     setTimeout(() => textareaRef.current?.focus(), 0);
   };
+
+  const handleImageFiles = useCallback(
+    async (files: FileList | File[]) => {
+      if (!selectedProject) return;
+      const list = Array.from(files).filter((f) => f.type.startsWith('image/'));
+      for (const file of list.slice(0, 4)) {
+        try {
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('读取图片失败'));
+            reader.readAsDataURL(file);
+          });
+          const uploaded = await api.uploadImage(selectedProject.id, {
+            filename: file.name || 'screenshot.png',
+            mimeType: file.type || 'image/png',
+            base64: dataUrl,
+          });
+          setAttachedImages((prev) => [...prev, { path: uploaded.path, fileName: uploaded.fileName, previewUrl: dataUrl }]);
+          toast(`已附加截图 ${uploaded.fileName}`, 'success');
+        } catch (err) {
+          toast(err instanceof Error ? err.message : '上传截图失败', 'error');
+        }
+      }
+    },
+    [selectedProject, toast]
+  );
 
   const handleSend = async () => {
     if (!selectedProject || !prompt.trim()) return;
@@ -724,8 +862,10 @@ export default function App() {
 
     const text = prompt.trim();
     const curAttachments = [...attachments];
+    const curImages = [...attachedImages];
     setPrompt('');
     setAttachments([]);
+    setAttachedImages([]);
     setMentionQuery(null);
     nearBottomRef.current = true;
 
@@ -735,12 +875,17 @@ export default function App() {
         hostId: selectedEngine === 'local-claude' ? 'local' : selectedHostId,
         engine: selectedEngine,
         permissionPolicy,
+        roleId: selectedRoleId || undefined,
         withGit: withGitSync,
+        syncMode,
+        injectMemory,
         attachments: curAttachments,
+        imagePaths: curImages.map((img) => img.path),
       });
     } catch (err) {
       setPrompt(text);
       setAttachments(curAttachments);
+      setAttachedImages(curImages);
       toast(err instanceof Error ? err.message : '发送失败', 'error');
     }
   };
@@ -807,6 +952,51 @@ export default function App() {
         label: rightCollapsed ? '展开右侧 Git/文件栏' : '折叠右侧 Git/文件栏',
         category: '视图',
         run: () => setRightCollapsed((v) => !v),
+      },
+      {
+        id: 'open-agent-hub',
+        label: '扫描与安装主流 Agent / Harness 与升级检查',
+        category: 'Agent 中心',
+        run: () => {
+          setAgentHubTab('tools');
+          setAgentHubOpen(true);
+        },
+      },
+      {
+        id: 'open-roles',
+        label: '管理自定义 Agent 角色 (@architect / @coder / @reviewer)',
+        category: 'Agent 中心',
+        run: () => {
+          setAgentHubTab('roles');
+          setAgentHubOpen(true);
+        },
+      },
+      {
+        id: 'open-analytics',
+        label: '查看用量费用统计与安全审计日志',
+        category: '观测',
+        run: () => {
+          setAgentHubTab('analytics');
+          setAgentHubOpen(true);
+        },
+      },
+      {
+        id: 'open-pipelines',
+        label: '打开多 Agent 流水线 (Mission Control)',
+        category: '协作',
+        run: () => {
+          setMissionTab('pipelines');
+          setMissionOpen(true);
+        },
+      },
+      {
+        id: 'open-memory',
+        label: '打开项目决策记忆账本 (Project Memory)',
+        category: '协作',
+        run: () => {
+          setMissionTab('memory');
+          setMissionOpen(true);
+        },
       },
       {
         id: 'open-ops',
@@ -1036,6 +1226,31 @@ export default function App() {
               手机链接
             </button>
           )}
+
+          <button
+            onClick={() => {
+              setAgentHubTab('tools');
+              setAgentHubOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/12 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20"
+            title="扫描安装主流 Agent/Harness、自定义 Agent 角色、查看用量与安全审计"
+          >
+            <Cpu className="h-3.5 w-3.5 text-sky-400" />
+            <span className="hidden md:inline">Agent & 角色</span>
+          </button>
+
+          <button
+            disabled={!selectedProject}
+            onClick={() => {
+              setMissionTab('pipelines');
+              setMissionOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/35 bg-violet-500/12 px-2.5 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/20 disabled:opacity-40"
+            title="多 Agent 流水线编排与 Project Memory 记忆账本"
+          >
+            <Layers className="h-3.5 w-3.5 text-violet-400" />
+            <span className="hidden lg:inline">流水线 & 记忆</span>
+          </button>
 
           <button
             onClick={() => setOpsOpen(true)}
@@ -1403,6 +1618,28 @@ export default function App() {
                     执行中 {elapsedSec}s
                   </span>
                 )}
+                {selectedThread.hostId !== 'local' && !selectedThread.running && (
+                  <button
+                    onClick={() =>
+                      void api
+                        .reattachThread(selectedThread.id)
+                        .then((r) =>
+                          toast(
+                            r.replayedLines > 0
+                              ? `已从远端 WAL 恢复 ${r.replayedLines} 条事件`
+                              : '远端 WAL 日志已是最新，无遗漏事件',
+                            'info'
+                          )
+                        )
+                        .catch((e) => toast(e instanceof Error ? e.message : '断线续传失败', 'error'))
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+                    title="若电脑休眠或断网导致 SSH 中断，点击拉回远端持久化的 WAL 日志"
+                  >
+                    <RotateCcw className="h-3 w-3 text-emerald-400" />
+                    断线续传
+                  </button>
+                )}
                 {boot.platform.localClaudeAvailable && messages.length > 0 && (
                   <button
                     onClick={() =>
@@ -1446,36 +1683,57 @@ export default function App() {
             </div>
           ) : (
             <div className="relative flex min-h-0 flex-1 flex-col">
-              {/* Pending Approval Banner */}
+              {/* Pending Approval Banner with Zero-Trust Risk Breakdown */}
               {activeThreadApprovals.length > 0 && (
                 <div className="border-b border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs">
-                  {activeThreadApprovals.map((app) => (
-                    <div key={app.id} className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <ShieldCheck className="h-4 w-4 shrink-0 text-amber-400" />
-                        <div>
-                          <span className="font-semibold text-amber-200">等待权限审批 · {app.toolName}</span>
-                          <div className="font-mono text-[11px] text-amber-100/90">{app.summary}</div>
+                  {activeThreadApprovals.map((app) => {
+                    const risk = app.riskLevel || 'medium';
+                    const riskCls =
+                      risk === 'critical'
+                        ? 'bg-rose-600 text-white'
+                        : risk === 'high'
+                          ? 'bg-orange-500/30 text-orange-200 border border-orange-500/50'
+                          : risk === 'medium'
+                            ? 'bg-amber-500/25 text-amber-200 border border-amber-500/40'
+                            : 'bg-slate-700 text-slate-200';
+                    return (
+                      <div key={app.id} className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-start gap-2">
+                          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase ${riskCls}`}>
+                                {risk}
+                              </span>
+                              <span className="font-semibold text-amber-200">等待权限审批 · {app.toolName}</span>
+                            </div>
+                            <div className="mt-0.5 truncate font-mono text-[11px] text-amber-100/90">{app.summary}</div>
+                            {app.riskReasons && app.riskReasons.length > 0 && (
+                              <div className="mt-0.5 text-[11px] text-amber-300/85">
+                                {app.riskReasons.join(' · ')}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 gap-2">
+                          <button
+                            onClick={() => void api.resolveApproval(app.id, true)}
+                            className="inline-flex items-center gap-1 rounded bg-emerald-600 px-3 py-1 font-medium text-white hover:bg-emerald-500"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                            批准执行
+                          </button>
+                          <button
+                            onClick={() => void api.resolveApproval(app.id, false)}
+                            className="inline-flex items-center gap-1 rounded bg-rose-600 px-3 py-1 font-medium text-white hover:bg-rose-500"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                            拒绝
+                          </button>
                         </div>
                       </div>
-                      <div className="flex gap-2">
-                        <button
-                          onClick={() => void api.resolveApproval(app.id, true)}
-                          className="inline-flex items-center gap-1 rounded bg-emerald-600 px-3 py-1 font-medium text-white hover:bg-emerald-500"
-                        >
-                          <Check className="h-3.5 w-3.5" />
-                          批准执行
-                        </button>
-                        <button
-                          onClick={() => void api.resolveApproval(app.id, false)}
-                          className="inline-flex items-center gap-1 rounded bg-rose-600 px-3 py-1 font-medium text-white hover:bg-rose-500"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                          拒绝
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -1553,12 +1811,23 @@ export default function App() {
               )}
 
               {/* Composer */}
-              <div className="relative border-t border-slate-800/90 bg-[#0e1420] p-3">
+              <div
+                onDragOver={(e) => {
+                  if (e.dataTransfer.types.includes('Files')) e.preventDefault();
+                }}
+                onDrop={(e) => {
+                  if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                    e.preventDefault();
+                    void handleImageFiles(e.dataTransfer.files);
+                  }
+                }}
+                className="relative border-t border-slate-800/90 bg-[#0e1420] p-3"
+              >
                 {/* @ Autocomplete Popover */}
                 {mentionQuery !== null && mentionOptions.length > 0 && (
-                  <div className="absolute bottom-full left-3 right-3 z-40 mb-1.5 max-h-60 overflow-y-auto rounded-xl border border-slate-700 bg-[#111827] p-1.5 shadow-2xl">
+                  <div className="absolute bottom-full left-3 right-3 z-40 mb-1.5 max-h-64 overflow-y-auto rounded-xl border border-slate-700 bg-[#111827] p-1.5 shadow-2xl">
                     <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                      选择 @Agent 或 @项目文件（↑↓ 切换，Enter/Tab 确认）
+                      选择 @角色 / @主机Agent / @项目文件（↑↓ 切换，Enter/Tab 确认）
                     </div>
                     {mentionOptions.map((opt, idx) => (
                       <button
@@ -1573,7 +1842,9 @@ export default function App() {
                         }`}
                       >
                         <span className="flex min-w-0 items-center gap-1.5 font-mono">
-                          {opt.kind === 'agent' ? (
+                          {opt.kind === 'role' ? (
+                            <Sparkles className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                          ) : opt.kind === 'agent' ? (
                             <Bot className="h-3.5 w-3.5 shrink-0 text-amber-300" />
                           ) : (
                             <FileCode2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
@@ -1586,16 +1857,60 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Target chips + policy */}
+                {/* User-Defined Role Chips Row */}
+                {roles.length > 0 && (
+                  <div className="mb-1.5 flex flex-wrap items-center gap-1 text-xs">
+                    <span className="mr-0.5 text-[10px] text-slate-500">角色:</span>
+                    {roles.map((r) => {
+                      const active = selectedRoleId === r.id;
+                      const style = ROLE_CHIP_STYLES[r.color] || ROLE_CHIP_STYLES.sky;
+                      return (
+                        <button
+                          key={r.id}
+                          onClick={() => {
+                            if (active) {
+                              setSelectedRoleId(null);
+                              return;
+                            }
+                            setSelectedRoleId(r.id);
+                            setSelectedEngine(r.engine);
+                            if (r.engine !== 'local-claude') setSelectedHostId(r.hostId);
+                            setPermissionPolicy(r.permissionPolicy);
+                          }}
+                          title={`${r.name} — ${r.description || r.systemPrompt}`}
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition ${
+                            active ? style.active : style.idle
+                          }`}
+                        >
+                          <span className="font-mono">@{r.slug}</span>
+                          <span className="opacity-80">{r.name}</span>
+                        </button>
+                      );
+                    })}
+                    <button
+                      onClick={() => {
+                        setAgentHubTab('roles');
+                        setAgentHubOpen(true);
+                      }}
+                      className="rounded-full border border-dashed border-slate-700 px-2 py-0.5 text-[10px] text-slate-400 hover:border-sky-500 hover:text-sky-300"
+                      title="自定义或编辑 Agent 角色"
+                    >
+                      + 自定义角色
+                    </button>
+                  </div>
+                )}
+
+                {/* Target chips + policy + sync mode + memory toggle */}
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex flex-wrap items-center gap-1">
                     {boot.config.hosts.flatMap((h) =>
                       (['claude', 'codex'] as const).map((eng) => {
-                        const active = selectedHostId === h.id && selectedEngine === eng;
+                        const active = !selectedRoleId && selectedHostId === h.id && selectedEngine === eng;
                         return (
                           <button
                             key={`${h.id}-${eng}`}
                             onClick={() => {
+                              setSelectedRoleId(null);
                               setSelectedHostId(h.id);
                               setSelectedEngine(eng);
                               if (h.role === 'prod') setPermissionPolicy('host-approve');
@@ -1615,10 +1930,13 @@ export default function App() {
                     )}
                     {boot.platform.localClaudeAvailable && (
                       <button
-                        onClick={() => setSelectedEngine('local-claude')}
+                        onClick={() => {
+                          setSelectedRoleId(null);
+                          setSelectedEngine('local-claude');
+                        }}
                         title={`在本机直接运行 ${boot.platform.localClaudeModel || 'Claude Code CLI'}（免同步，极速响应）`}
                         className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] transition ${
-                          selectedEngine === 'local-claude'
+                          !selectedRoleId && selectedEngine === 'local-claude'
                             ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/60'
                             : 'bg-slate-900 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
                         }`}
@@ -1629,28 +1947,54 @@ export default function App() {
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <select
                       value={permissionPolicy}
                       onChange={(e) => setPermissionPolicy(e.target.value as PermissionPolicy)}
                       className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300"
                     >
                       <option value="acceptEdits">自动编辑工作区 (推荐)</option>
-                      <option value="host-approve">界面交互审批 (Claude)</option>
+                      <option value="host-approve">零信任分级审批 (Claude)</option>
                       <option value="default">保守自动审核</option>
                       <option value="bypass">完全放行 (慎用)</option>
                     </select>
 
                     {selectedEngine !== 'local-claude' && (
-                      <label className="flex items-center gap-1 text-[11px] text-slate-400">
-                        <input
-                          type="checkbox"
-                          checked={withGitSync}
-                          onChange={(e) => setWithGitSync(e.target.checked)}
-                        />
-                        带 .git
-                      </label>
+                      <>
+                        <select
+                          value={syncMode}
+                          onChange={(e) => setSyncMode(e.target.value as SyncBackendMode)}
+                          title="Mutagen 实时增量同步；Git-native 轻量补丁同步（无额外守护进程）"
+                          className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+                        >
+                          <option value="mutagen">Mutagen</option>
+                          <option value="git-native">Git-native</option>
+                        </select>
+                        {syncMode === 'mutagen' && (
+                          <label className="flex items-center gap-1 text-[11px] text-slate-400">
+                            <input
+                              type="checkbox"
+                              checked={withGitSync}
+                              onChange={(e) => setWithGitSync(e.target.checked)}
+                            />
+                            .git
+                          </label>
+                        )}
+                      </>
                     )}
+
+                    <label
+                      className="flex items-center gap-1 text-[11px] text-slate-400"
+                      title="自动向 Agent 注入当前项目的 Project Memory 决策账本"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={injectMemory}
+                        onChange={(e) => setInjectMemory(e.target.checked)}
+                      />
+                      <Brain className="h-3 w-3 text-violet-400" />
+                      记忆
+                    </label>
 
                     <div className="relative">
                       <button
@@ -1728,9 +2072,9 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* File attachment chips */}
-                {attachments.length > 0 && (
-                  <div className="mb-2 flex flex-wrap gap-1.5">
+                {/* File & screenshot attachment chips */}
+                {(attachments.length > 0 || attachedImages.length > 0) && (
+                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
                     {attachments.map((f) => (
                       <span
                         key={f}
@@ -1746,15 +2090,64 @@ export default function App() {
                         </button>
                       </span>
                     ))}
+                    {attachedImages.map((img) => (
+                      <span
+                        key={img.path}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 text-[11px] text-indigo-200"
+                      >
+                        <img src={img.previewUrl} alt={img.fileName} className="h-5 w-5 rounded object-cover" />
+                        <span className="max-w-[120px] truncate font-mono">{img.fileName}</span>
+                        <button
+                          onClick={() => setAttachedImages((prev) => prev.filter((x) => x.path !== img.path))}
+                          className="text-indigo-300 hover:text-white"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
                   </div>
                 )}
 
+                <input
+                  ref={imageInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files) void handleImageFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+
                 <div className="flex items-end gap-2">
+                  <button
+                    type="button"
+                    disabled={!selectedProject}
+                    onClick={() => imageInputRef.current?.click()}
+                    title="上传或直接 ⌘V 粘贴截图（自动传至远端 VPS 供 Claude/Codex 分析）"
+                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-700/90 bg-slate-900 text-slate-300 hover:border-sky-500 hover:text-sky-300 disabled:opacity-40"
+                  >
+                    <ImageIcon className="h-4 w-4" />
+                  </button>
                   <textarea
                     ref={textareaRef}
                     rows={3}
                     value={prompt}
                     onChange={(e) => handlePromptChange(e.target.value)}
+                    onPaste={(e) => {
+                      const files: File[] = [];
+                      for (const item of Array.from(e.clipboardData.items)) {
+                        if (item.type.startsWith('image/')) {
+                          const f = item.getAsFile();
+                          if (f) files.push(f);
+                        }
+                      }
+                      if (files.length > 0) {
+                        e.preventDefault();
+                        void handleImageFiles(files);
+                      }
+                    }}
                     onKeyDown={(e) => {
                       if (mentionQuery !== null && mentionOptions.length > 0) {
                         if (e.key === 'ArrowDown') {
@@ -1783,7 +2176,7 @@ export default function App() {
                         void handleSend();
                       }
                     }}
-                    placeholder="输入任务，键入 @ 可补全 Agent 或引用项目文件（⌘/Ctrl + Enter 发送）..."
+                    placeholder="输入任务，键入 @ 补全角色/Agent/文件，直接 ⌘V 粘贴截图（⌘/Ctrl + Enter 发送）..."
                     className="min-h-[68px] flex-1 resize-none rounded-xl border border-slate-700/90 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                   />
                   {selectedThread?.running ? (
@@ -1835,10 +2228,21 @@ export default function App() {
                 <GitPanel
                   project={selectedProject}
                   activeWorktreePath={activeWorktreePath}
+                  activeThreadId={selectedThreadId}
                   hosts={boot.config.hosts}
                   localRuns={localRuns}
+                  portForwards={portForwards}
+                  detectedPorts={detectedPorts}
                   focusFile={focusFile}
                   onAttachFile={handleAttachFile}
+                  onPortForwardsChanged={setPortForwards}
+                  onForkedThread={(thread, wtPath, wtSlug) => {
+                    setThreads((prev) => upsertThread(prev, thread));
+                    setActiveWorktreePath(wtPath);
+                    setActiveWorktreeSlug(wtSlug);
+                    setSelectedThreadId(thread.id);
+                    setCenterMode('chat');
+                  }}
                   onSelectWorktree={(wtPath, wtSlug) => {
                     setActiveWorktreePath(wtPath);
                     setActiveWorktreeSlug(wtSlug);
@@ -1944,6 +2348,42 @@ export default function App() {
             onRefreshMetrics={refreshMetrics}
             onConfigUpdated={(cfg) => setBoot((prev) => (prev ? { ...prev, config: cfg } : prev))}
             onRefreshProjects={() => refreshProjects(true)}
+            onToast={toast}
+          />
+        )}
+
+        {agentHubOpen && (
+          <AgentHubModal
+            open={agentHubOpen}
+            initialTab={agentHubTab}
+            onClose={() => setAgentHubOpen(false)}
+            hosts={boot.config.hosts}
+            roles={roles}
+            localClaudeAvailable={boot.platform.localClaudeAvailable}
+            onRolesChanged={setRoles}
+            onToast={toast}
+          />
+        )}
+
+        {missionOpen && selectedProject && (
+          <MissionControlModal
+            open={missionOpen}
+            initialTab={missionTab}
+            onClose={() => setMissionOpen(false)}
+            project={selectedProject}
+            activeWorktreePath={activeWorktreePath}
+            activeThreadId={selectedThreadId}
+            hosts={boot.config.hosts}
+            roles={roles}
+            pipelines={pipelines}
+            onPipelineCreated={(pipeline) =>
+              setPipelines((prev) => (prev.some((p) => p.id === pipeline.id) ? prev : [pipeline, ...prev]))
+            }
+            onOpenThread={(threadId) => {
+              setSelectedThreadId(threadId);
+              setCenterMode('chat');
+              setMobileTab('chat');
+            }}
             onToast={toast}
           />
         )}
