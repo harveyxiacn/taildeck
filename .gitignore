@@ -1,0 +1,11 @@
+node_modules/
+dist/
+build/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.local

@@ -1,0 +1,33 @@
+# Maintainer: harveyxiacn
+pkgname=taildeck
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Cross-platform local-first remote agent workbench over Tailscale, Mutagen, Rex, Claude & Codex"
+arch=('any')
+url="https://github.com/harveyxiacn/taildeck"
+license=('MIT')
+depends=('nodejs>=22.13.0' 'git' 'openssh')
+optdepends=(
+  'tailscale: private WireGuard mesh networking'
+  'mutagen: fast bidirectional code sync to remote VPS'
+  'libnotify: native desktop completion notifications'
+)
+source=()
+
+build() {
+  cd "$startdir/../.."
+  npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+  npm run build
+}
+
+package() {
+  cd "$startdir/../.."
+  install -dm755 "$pkgdir/usr/lib/taildeck"
+  cp -a package.json shared server web node_modules "$pkgdir/usr/lib/taildeck/"
+  install -dm755 "$pkgdir/usr/bin"
+  cat > "$pkgdir/usr/bin/taildeck" <<'EOF'
+#!/usr/bin/env sh
+exec node /usr/lib/taildeck/server/dist/cli.js "$@"
+EOF
+  chmod 755 "$pkgdir/usr/bin/taildeck"
+}

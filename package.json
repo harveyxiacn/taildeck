@@ -1,0 +1,28 @@
+{
+  "name": "taildeck",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-platform local-first remote agent workbench over Tailscale, Mutagen, Rex, Claude Code, and Codex",
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "server",
+    "web"
+  ],
+  "bin": {
+    "taildeck": "./server/dist/cli.js"
+  },
+  "scripts": {
+    "dev": "npm run dev --workspace=server",
+    "dev:web": "npm run dev --workspace=web",
+    "build": "npm run build --workspace=shared && npm run build --workspace=web && npm run build --workspace=server",
+    "start": "node ./server/dist/cli.js start",
+    "test": "npm run test --workspace=server",
+    "service:install": "node ./server/dist/cli.js service install",
+    "service:uninstall": "node ./server/dist/cli.js service uninstall",
+    "service:status": "node ./server/dist/cli.js service status"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "TailDeck Remote Agent Workbench",
+  "short_name": "TailDeck",
+  "description": "Cross-platform local-first remote agent workbench over Tailscale, Mutagen, Rex, Claude Code & Codex",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": []
+}

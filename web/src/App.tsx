@@ -1,0 +1,1972 @@
+import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowDown,
+  BookMarked,
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  Command,
+  Copy,
+  Download,
+  FileCode2,
+  FolderGit2,
+  GitBranch,
+  HardDrive,
+  Laptop,
+  Lock,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
+  Pin,
+  Plus,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Terminal as TerminalIcon,
+  Trash2,
+  Wrench,
+  X,
+} from 'lucide-react';
+import type {
+  AgentEngine,
+  HostMetrics,
+  LocalRunInfo,
+  MessageRecord,
+  PendingApproval,
+  PermissionPolicy,
+  ProjectFileEntry,
+  ProjectInfo,
+  PromptTemplate,
+  SearchHit,
+  SyncSessionInfo,
+  ThreadRecord,
+  WsServerEvent,
+} from '@taildeck/shared';
+import { buildRemoteDevPath, sanitizeSlug } from '@taildeck/shared';
+import { api, buildWsUrl, type BootstrapPayload, UnauthorizedError } from './api';
+import type { CommandAction } from './components/CommandPalette';
+import { GitPanel } from './components/GitPanel';
+import { MarkdownRenderer } from './components/MarkdownRenderer';
+import { formatFriendlyError } from './lib/errorHints';
+
+// Code-split heavy panes & modals for crisp initial load (<250KB)
+const TerminalPane = lazy(() => import('./components/TerminalPane').then((m) => ({ default: m.TerminalPane })));
+const OpsModal = lazy(() => import('./components/OpsModal').then((m) => ({ default: m.OpsModal })));
+const NewProjectModal = lazy(() =>
+  import('./components/NewProjectModal').then((m) => ({ default: m.NewProjectModal }))
+);
+const CommandPalette = lazy(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
+
+interface Toast {
+  id: number;
+  message: string;
+  hint?: string;
+  level: 'info' | 'success' | 'error';
+}
+
+interface MentionOption {
+  kind: 'agent' | 'file';
+  label: string;
+  insertText: string;
+  detail: string;
+  hostId?: string;
+  engine?: AgentEngine;
+}
+
+function upsertThread(list: ThreadRecord[], thread: ThreadRecord): ThreadRecord[] {
+  const exists = list.some((t) => t.id === thread.id);
+  const next = exists ? list.map((t) => (t.id === thread.id ? thread : t)) : [thread, ...list];
+  return next.sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+}
+
+// Memoized message card so live streaming tokens never re-render historical messages
+const MessageItem = memo(function MessageItem({
+  m,
+  expanded,
+  onToggleExpand,
+  onFileClick,
+}: {
+  m: MessageRecord;
+  expanded: boolean;
+  onToggleExpand: (id: string) => void;
+  onFileClick: (filePath: string) => void;
+}) {
+  if (m.role === 'user') {
+    const attachments = Array.isArray(m.meta?.attachments) ? (m.meta?.attachments as string[]) : [];
+    return (
+      <div className="flex justify-end">
+        <div className="max-w-[85%] rounded-2xl rounded-br-sm border border-sky-500/30 bg-sky-600/20 px-3.5 py-2.5 text-sm text-slate-100">
+          {Boolean(m.meta?.mention) && (
+            <div className="mb-1 font-mono text-[10px] text-sky-300">{String(m.meta?.mention)}</div>
+          )}
+          {attachments.length > 0 && (
+            <div className="mb-1.5 flex flex-wrap gap-1">
+              {attachments.map((f) => (
+                <button
+                  key={f}
+                  onClick={() => onFileClick(f)}
+                  className="inline-flex items-center gap-1 rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] text-sky-200 hover:bg-sky-500/35"
+                >
+                  <FileCode2 className="h-2.5 w-2.5" />
+                  {f}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="whitespace-pre-wrap">{m.content}</div>
+        </div>
+      </div>
+    );
+  }
+
+  if (m.kind === 'thinking') {
+    return (
+      <div className="rounded-lg border border-slate-800/70 bg-slate-900/40 px-3 py-1.5 text-xs">
+        <button
+          onClick={() => onToggleExpand(m.id)}
+          className="flex items-center gap-1 text-slate-400 hover:text-slate-200"
+        >
+          {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          思考过程 ({m.content.length} 字)
+        </button>
+        {expanded && <pre className="mt-1.5 whitespace-pre-wrap font-mono text-[11px] text-slate-400">{m.content}</pre>}
+      </div>
+    );
+  }
+
+  if (m.kind === 'tool_use' || m.kind === 'tool_result') {
+    return (
+      <div className="rounded-lg border border-slate-800/80 bg-[#0e1524] px-3 py-1.5 text-xs">
+        <button
+          onClick={() => onToggleExpand(m.id)}
+          className="flex w-full items-center justify-between gap-2 text-left"
+        >
+          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-sky-300">
+            <Wrench className="h-3 w-3" />
+            {m.kind === 'tool_use' ? `调用工具: ${m.content}` : `工具输出 (${m.content.length} 字符)`}
+          </span>
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 text-slate-500" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 text-slate-500" />
+          )}
+        </button>
+        {expanded && (
+          <pre className="mt-1.5 max-h-60 overflow-auto whitespace-pre-wrap rounded bg-slate-950/90 p-2 font-mono text-[11px] text-slate-300">
+            {m.kind === 'tool_use' && m.meta?.input ? JSON.stringify(m.meta.input, null, 2) : m.content}
+          </pre>
+        )}
+      </div>
+    );
+  }
+
+  if (m.kind === 'result' || m.kind === 'system' || m.kind === 'approval_request' || m.kind === 'approval_response') {
+    return (
+      <div className="flex items-center justify-center">
+        <span className="rounded-full border border-slate-800 bg-slate-900/90 px-3 py-1 font-mono text-[11px] text-slate-400">
+          {m.content}
+        </span>
+      </div>
+    );
+  }
+
+  if (m.kind === 'error') {
+    const friendly = formatFriendlyError(m.content);
+    return (
+      <div className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-950/40 p-3 text-xs text-rose-200">
+        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+        <div className="min-w-0 flex-1 space-y-1">
+          <pre className="whitespace-pre-wrap font-mono">{friendly.message}</pre>
+          {friendly.hint && <div className="text-[11px] text-amber-300/90">建议：{friendly.hint}</div>}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-2xl rounded-bl-sm border border-slate-800/90 bg-[#111827] px-4 py-3 text-sm leading-6 text-slate-100">
+      <MarkdownRenderer content={m.content} onFileClick={onFileClick} />
+    </div>
+  );
+});
+
+export default function App() {
+  const [authRequired, setAuthRequired] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
+  const [boot, setBoot] = useState<BootstrapPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [, setSyncs] = useState<SyncSessionInfo[]>([]);
+  const [threads, setThreads] = useState<ThreadRecord[]>([]);
+  const [metrics, setMetrics] = useState<HostMetrics[]>([]);
+  const [templates, setTemplates] = useState<PromptTemplate[]>([]);
+  const [localRuns, setLocalRuns] = useState<Array<LocalRunInfo & { output: string }>>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [activeWorktreePath, setActiveWorktreePath] = useState<string | undefined>(undefined);
+  const [activeWorktreeSlug, setActiveWorktreeSlug] = useState<string | undefined>(undefined);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<MessageRecord[]>([]);
+  const [streamingDraft, setStreamingDraft] = useState<{ text: string; thinking: string }>({ text: '', thinking: '' });
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  const [centerMode, setCenterMode] = useState<'chat' | 'terminal'>('chat');
+  const [mobileTab, setMobileTab] = useState<'projects' | 'chat' | 'terminal' | 'git'>('chat');
+  const [opsOpen, setOpsOpen] = useState(false);
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [creatingThread, setCreatingThread] = useState(false);
+
+  // Resizable & collapsible desktop panes
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [leftWidth, setLeftWidth] = useState(() => Number(localStorage.getItem('td_left_w')) || 280);
+  const [rightWidth, setRightWidth] = useState(() => Number(localStorage.getItem('td_right_w')) || 420);
+
+  // Thread inline rename
+  const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState('');
+
+  // Composer state + @ autocomplete + file attachments
+  const [prompt, setPrompt] = useState('');
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [selectedHostId, setSelectedHostId] = useState('');
+  const [selectedEngine, setSelectedEngine] = useState<AgentEngine>('claude');
+  const [permissionPolicy, setPermissionPolicy] = useState<PermissionPolicy>('acceptEdits');
+  const [withGitSync, setWithGitSync] = useState(false);
+  const [showTemplates, setShowTemplates] = useState(false);
+  const [newTplName, setNewTplName] = useState('');
+  const [projectFilesCache, setProjectFilesCache] = useState<ProjectFileEntry[]>([]);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+
+  // Right panel file focus
+  const [focusFile, setFocusFile] = useState<string | null>(null);
+
+  // Search state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  // UI feedback & smart scroll
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [gitRefreshTrigger, setGitRefreshTrigger] = useState(0);
+  const [expandedBlocks, setExpandedBlocks] = useState<Record<string, boolean>>({});
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const selectedThreadRef = useRef<string | null>(null);
+  selectedThreadRef.current = selectedThreadId;
+  const nearBottomRef = useRef(true);
+
+  const toast = useCallback((message: string, level: 'info' | 'success' | 'error' = 'info') => {
+    const parsed = level === 'error' ? formatFriendlyError(message) : { message };
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev.slice(-3), { id, message: parsed.message, hint: parsed.hint, level }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, level === 'error' ? 6000 : 3800);
+  }, []);
+
+  const loadBootstrap = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await api.bootstrap();
+      setAuthRequired(false);
+      setBoot(data);
+      setProjects(data.projects);
+      setSyncs(data.syncs);
+      setThreads(data.threads);
+      setTemplates(data.templates);
+      setMetrics(data.hostMetrics);
+      setPendingApprovals(data.pendingApprovals);
+      setLocalRuns(data.localRuns);
+      setWithGitSync(data.config.defaultWithGit);
+
+      if (data.config.hosts.length > 0) {
+        setSelectedHostId((prev) =>
+          data.config.hosts.some((h) => h.id === prev) ? prev : data.config.hosts[0].id
+        );
+      }
+
+      if (data.projects.length > 0) {
+        const firstProj = data.projects[0];
+        setSelectedProjectId((prev) => (prev && data.projects.some((p) => p.id === prev) ? prev : firstProj.id));
+      }
+
+      if (window.location.search.includes('token=')) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('token');
+        window.history.replaceState({}, '', url.toString());
+      }
+
+      api
+        .probeMetrics()
+        .then((m) => setMetrics(m.metrics))
+        .catch(() => undefined);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setAuthRequired(true);
+      } else {
+        toast(err instanceof Error ? err.message : '初始化失败', 'error');
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    void loadBootstrap();
+  }, [loadBootstrap]);
+
+  // WebSocket live subscription
+  useEffect(() => {
+    if (!boot || authRequired) return;
+    let ws: WebSocket | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let alive = true;
+
+    const connect = () => {
+      if (!alive) return;
+      ws = new WebSocket(buildWsUrl('/ws'));
+      ws.onmessage = (ev) => {
+        try {
+          const event = JSON.parse(String(ev.data)) as WsServerEvent;
+          if (event.type === 'message_delta') {
+            if (event.threadId === selectedThreadRef.current) {
+              setStreamingDraft((prev) =>
+                event.kind === 'thinking'
+                  ? { ...prev, thinking: prev.thinking + event.delta }
+                  : { ...prev, text: prev.text + event.delta }
+              );
+            }
+          } else if (event.type === 'message_draft_clear') {
+            if (event.threadId === selectedThreadRef.current) {
+              setStreamingDraft({ text: '', thinking: '' });
+            }
+          } else if (event.type === 'message_added') {
+            if (event.threadId === selectedThreadRef.current) {
+              setMessages((prev) => (prev.some((m) => m.id === event.message.id) ? prev : [...prev, event.message]));
+            }
+          } else if (event.type === 'thread_updated') {
+            setThreads((prev) => upsertThread(prev, event.thread));
+            if (!event.thread.running) {
+              if (event.thread.id === selectedThreadRef.current) {
+                setStreamingDraft({ text: '', thinking: '' });
+              }
+              setGitRefreshTrigger((n) => n + 1);
+            }
+          } else if (event.type === 'approval_requested') {
+            setPendingApprovals((prev) => [...prev, event.approval]);
+            toast(`待审批: ${event.approval.toolName}`, 'info');
+          } else if (event.type === 'approval_resolved') {
+            setPendingApprovals((prev) => prev.filter((a) => a.id !== event.approvalId));
+          } else if (event.type === 'sync_updated') {
+            setSyncs(event.sessions);
+            api
+              .listProjects(true)
+              .then((res) => setProjects(res.projects))
+              .catch(() => undefined);
+          } else if (event.type === 'host_metrics') {
+            setMetrics((prev) => {
+              const idx = prev.findIndex((m) => m.hostId === event.metrics.hostId);
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = event.metrics;
+                return copy;
+              }
+              return [...prev, event.metrics];
+            });
+          } else if (event.type === 'local_run_started') {
+            setLocalRuns((prev) => [...prev, { ...event.run, output: '' }]);
+          } else if (event.type === 'local_run_output') {
+            setLocalRuns((prev) =>
+              prev.map((r) => (r.id === event.runId ? { ...r, output: (r.output + event.chunk).slice(-60_000) } : r))
+            );
+          } else if (event.type === 'local_run_exited') {
+            setLocalRuns((prev) =>
+              prev.map((r) => (r.id === event.runId ? { ...r, status: 'exited', exitCode: event.exitCode } : r))
+            );
+          } else if (event.type === 'notification') {
+            toast(`${event.title}: ${event.body}`, event.level === 'error' ? 'error' : 'success');
+            if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
+              new Notification(event.title, { body: event.body });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = () => {
+        if (alive) timer = setTimeout(connect, 2500);
+      };
+    };
+
+    connect();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+      ws?.close();
+    };
+  }, [boot, authRequired, toast]);
+
+  // Load messages on thread switch
+  useEffect(() => {
+    setStreamingDraft({ text: '', thinking: '' });
+    if (!selectedThreadId) {
+      setMessages([]);
+      return;
+    }
+    api
+      .listMessages(selectedThreadId, { limit: 150 })
+      .then((res) => {
+        setMessages(res.messages);
+        if (res.pendingApprovals.length > 0) {
+          setPendingApprovals((prev) => {
+            const ids = new Set(prev.map((p) => p.id));
+            return [...prev, ...res.pendingApprovals.filter((p) => !ids.has(p.id))];
+          });
+        }
+      })
+      .catch(() => setMessages([]));
+  }, [selectedThreadId]);
+
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === selectedProjectId) || null,
+    [projects, selectedProjectId]
+  );
+
+  const projectThreads = useMemo(
+    () => threads.filter((t) => t.projectId === selectedProjectId),
+    [threads, selectedProjectId]
+  );
+
+  const selectedThread = useMemo(
+    () => threads.find((t) => t.id === selectedThreadId) || null,
+    [threads, selectedThreadId]
+  );
+
+  // Live elapsed timer when active thread is running
+  useEffect(() => {
+    if (!selectedThread?.running) {
+      setElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    const id = setInterval(() => setElapsedSec(Math.floor((Date.now() - start) / 1000)), 500);
+    return () => clearInterval(id);
+  }, [selectedThread?.running, selectedThread?.id]);
+
+  // Preload project file list for @ autocomplete
+  useEffect(() => {
+    if (!selectedProjectId) {
+      setProjectFilesCache([]);
+      return;
+    }
+    api
+      .listFiles(selectedProjectId, '', 200, activeWorktreePath)
+      .then((res) => setProjectFilesCache(res.files))
+      .catch(() => setProjectFilesCache([]));
+  }, [selectedProjectId, activeWorktreePath, gitRefreshTrigger]);
+
+  // Smart auto-scroll: only scroll when user is already near bottom
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    nearBottomRef.current = true;
+    setShowScrollBottom(false);
+  }, []);
+
+  useEffect(() => {
+    if (nearBottomRef.current) {
+      scrollToBottom(false);
+    } else if (messages.length > 0 || streamingDraft.text) {
+      setShowScrollBottom(true);
+    }
+  }, [messages.length, streamingDraft.text, streamingDraft.thinking, scrollToBottom]);
+
+  // Sync host/engine selector when switching thread
+  useEffect(() => {
+    if (selectedThread) {
+      if (selectedThread.engine === 'local-claude') {
+        setSelectedEngine('local-claude');
+      } else {
+        setSelectedHostId(selectedThread.hostId);
+        setSelectedEngine(selectedThread.engine);
+      }
+      setPermissionPolicy(selectedThread.permissionPolicy);
+    }
+  }, [selectedThread]);
+
+  // Pick first thread of project automatically if current thread belongs to another project
+  useEffect(() => {
+    if (!selectedProjectId) return;
+    const belongs = threads.find((t) => t.id === selectedThreadId && t.projectId === selectedProjectId);
+    if (!belongs) {
+      const first = threads.find((t) => t.projectId === selectedProjectId);
+      setSelectedThreadId(first ? first.id : null);
+    }
+  }, [selectedProjectId, threads, selectedThreadId]);
+
+  const refreshProjects = useCallback(async (force = true) => {
+    const res = await api.listProjects(force);
+    setProjects(res.projects);
+    setSyncs(res.syncs);
+  }, []);
+
+  const refreshMetrics = useCallback(async () => {
+    const res = await api.probeMetrics();
+    setMetrics(res.metrics);
+  }, []);
+
+  const handleNewThread = useCallback(async () => {
+    if (!selectedProject || creatingThread) return;
+    setCreatingThread(true);
+    try {
+      const res = await api.createThread({
+        projectId: selectedProject.id,
+        worktreePath: activeWorktreePath,
+        worktreeSlug: activeWorktreeSlug,
+        hostId: selectedEngine === 'local-claude' ? 'local' : selectedHostId,
+        engine: selectedEngine,
+        permissionPolicy,
+      });
+      setThreads((prev) => upsertThread(prev, res.thread));
+      setSelectedThreadId(res.thread.id);
+      setCenterMode('chat');
+      setTimeout(() => textareaRef.current?.focus(), 50);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : '新建会话失败', 'error');
+    } finally {
+      setCreatingThread(false);
+    }
+  }, [selectedProject, creatingThread, activeWorktreePath, activeWorktreeSlug, selectedHostId, selectedEngine, permissionPolicy, toast]);
+
+  // Global keyboard shortcuts (Cmd+K, Cmd+N, Cmd+B, Cmd+J)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (key === 'b') {
+        e.preventDefault();
+        setLeftCollapsed((v) => !v);
+      } else if (key === 'j') {
+        e.preventDefault();
+        setCenterMode((m) => (m === 'chat' ? 'terminal' : 'chat'));
+      } else if (key === 'n' && !e.shiftKey) {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+          e.preventDefault();
+          void handleNewThread();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleNewThread]);
+
+  // Resizable splitter drag handler
+  const startResize = (side: 'left' | 'right', e: React.PointerEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = side === 'left' ? leftWidth : rightWidth;
+    const onMove = (ev: PointerEvent) => {
+      const delta = ev.clientX - startX;
+      if (side === 'left') {
+        const next = Math.max(210, Math.min(440, startW + delta));
+        setLeftWidth(next);
+        localStorage.setItem('td_left_w', String(next));
+      } else {
+        const next = Math.max(320, Math.min(680, startW - delta));
+        setRightWidth(next);
+        localStorage.setItem('td_right_w', String(next));
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  // @ Autocomplete candidates (remote hosts × engines + @local-claude + project files)
+  const mentionOptions = useMemo<MentionOption[]>(() => {
+    if (mentionQuery === null || !boot) return [];
+    const q = mentionQuery.toLowerCase();
+    const list: MentionOption[] = [];
+
+    for (const h of boot.config.hosts) {
+      for (const eng of ['claude', 'codex'] as const) {
+        const tag = `@${h.alias}-${eng}`;
+        if (!q || tag.toLowerCase().includes(q) || h.label.toLowerCase().includes(q)) {
+          list.push({
+            kind: 'agent',
+            label: tag,
+            insertText: `${tag} `,
+            detail: `${h.label} (${h.user})`,
+            hostId: h.id,
+            engine: eng,
+          });
+        }
+      }
+    }
+
+    if (boot.platform.localClaudeAvailable) {
+      const tag = '@local-claude';
+      if (!q || tag.includes(q) || 'local'.includes(q) || 'deepseek'.includes(q)) {
+        list.push({
+          kind: 'agent',
+          label: tag,
+          insertText: `${tag} `,
+          detail: `本机直跑 (${boot.platform.localClaudeModel || 'Claude CLI'}) · 免同步`,
+          hostId: 'local',
+          engine: 'local-claude',
+        });
+      }
+    }
+
+    const fileHits = projectFilesCache
+      .filter((f) => !q || f.path.toLowerCase().includes(q))
+      .slice(0, 12);
+    for (const f of fileHits) {
+      list.push({
+        kind: 'file',
+        label: f.path,
+        insertText: '',
+        detail: '引用文件到上下文',
+      });
+    }
+    return list.slice(0, 14);
+  }, [mentionQuery, boot, projectFilesCache]);
+
+  const handlePromptChange = (val: string) => {
+    setPrompt(val);
+    const el = textareaRef.current;
+    const caret = el ? el.selectionStart : val.length;
+    const before = val.slice(0, caret);
+    const m = before.match(/(?:^|\s)@([^\s@]*)$/);
+    if (m) {
+      setMentionQuery(m[1]);
+      setMentionIndex(0);
+    } else {
+      setMentionQuery(null);
+    }
+  };
+
+  const applyMentionOption = (opt: MentionOption) => {
+    const el = textareaRef.current;
+    const caret = el ? el.selectionStart : prompt.length;
+    const before = prompt.slice(0, caret);
+    const after = prompt.slice(caret);
+    const replacedBefore = before.replace(/(?:^|\s)@([^\s@]*)$/, (full) => {
+      const prefix = full.startsWith(' ') || full.startsWith('\n') ? full[0] : '';
+      return opt.kind === 'agent' ? `${prefix}${opt.insertText}` : prefix;
+    });
+
+    if (opt.kind === 'agent' && opt.engine) {
+      if (opt.engine === 'local-claude') {
+        setSelectedEngine('local-claude');
+      } else if (opt.hostId) {
+        setSelectedHostId(opt.hostId);
+        setSelectedEngine(opt.engine);
+      }
+    } else if (opt.kind === 'file') {
+      setAttachments((prev) => (prev.includes(opt.label) ? prev : [...prev, opt.label]));
+    }
+
+    setPrompt(`${replacedBefore}${after}`);
+    setMentionQuery(null);
+    setTimeout(() => textareaRef.current?.focus(), 0);
+  };
+
+  const handleSend = async () => {
+    if (!selectedProject || !prompt.trim()) return;
+    if ('Notification' in window && Notification.permission === 'default') {
+      void Notification.requestPermission();
+    }
+
+    let targetThreadId = selectedThreadId;
+    if (!targetThreadId) {
+      const created = await api.createThread({
+        projectId: selectedProject.id,
+        worktreePath: activeWorktreePath,
+        worktreeSlug: activeWorktreeSlug,
+        hostId: selectedEngine === 'local-claude' ? 'local' : selectedHostId,
+        engine: selectedEngine,
+        permissionPolicy,
+      });
+      setThreads((prev) => upsertThread(prev, created.thread));
+      setSelectedThreadId(created.thread.id);
+      targetThreadId = created.thread.id;
+    }
+
+    const text = prompt.trim();
+    const curAttachments = [...attachments];
+    setPrompt('');
+    setAttachments([]);
+    setMentionQuery(null);
+    nearBottomRef.current = true;
+
+    try {
+      await api.sendPrompt(targetThreadId, {
+        prompt: text,
+        hostId: selectedEngine === 'local-claude' ? 'local' : selectedHostId,
+        engine: selectedEngine,
+        permissionPolicy,
+        withGit: withGitSync,
+        attachments: curAttachments,
+      });
+    } catch (err) {
+      setPrompt(text);
+      setAttachments(curAttachments);
+      toast(err instanceof Error ? err.message : '发送失败', 'error');
+    }
+  };
+
+  const handleToggleExpand = useCallback((id: string) => {
+    setExpandedBlocks((p) => ({ ...p, [id]: !p[id] }));
+  }, []);
+
+  const handleFileClick = useCallback((filePath: string) => {
+    setFocusFile(filePath);
+    setRightCollapsed(false);
+    setMobileTab('git');
+  }, []);
+
+  const handleAttachFile = useCallback((filePath: string) => {
+    setAttachments((prev) => (prev.includes(filePath) ? prev : [...prev, filePath]));
+    setMobileTab('chat');
+    setCenterMode('chat');
+    setTimeout(() => textareaRef.current?.focus(), 40);
+    toast(`已引用文件 ${filePath}`, 'info');
+  }, [toast]);
+
+  const activeRemoteCwd = useMemo(() => {
+    if (!boot || !selectedProject) return undefined;
+    const host = boot.config.hosts.find((h) => h.id === selectedHostId) || boot.config.hosts[0];
+    if (!host) return undefined;
+    const slug = activeWorktreeSlug
+      ? sanitizeSlug(`${selectedProject.name}--${activeWorktreeSlug}`)
+      : sanitizeSlug(selectedProject.name);
+    return buildRemoteDevPath(host.remoteDevRoot, boot.config.workstationId, slug);
+  }, [boot, selectedProject, selectedHostId, activeWorktreeSlug]);
+
+  const paletteActions = useMemo<CommandAction[]>(() => {
+    const acts: CommandAction[] = [
+      {
+        id: 'new-project',
+        label: '新建 / 克隆 / 导入本地项目',
+        category: '项目',
+        run: () => setNewProjectOpen(true),
+      },
+      {
+        id: 'new-thread',
+        label: '在当前项目新建 Agent 会话',
+        category: '会话',
+        shortcut: '⌘N',
+        run: () => void handleNewThread(),
+      },
+      {
+        id: 'toggle-term',
+        label: centerMode === 'chat' ? '切换到原生终端 / Rex' : '切换回 @Agent 对话流',
+        category: '视图',
+        shortcut: '⌘J',
+        run: () => setCenterMode((m) => (m === 'chat' ? 'terminal' : 'chat')),
+      },
+      {
+        id: 'toggle-left',
+        label: leftCollapsed ? '展开左侧项目栏' : '折叠左侧项目栏',
+        category: '视图',
+        shortcut: '⌘B',
+        run: () => setLeftCollapsed((v) => !v),
+      },
+      {
+        id: 'toggle-right',
+        label: rightCollapsed ? '展开右侧 Git/文件栏' : '折叠右侧 Git/文件栏',
+        category: '视图',
+        run: () => setRightCollapsed((v) => !v),
+      },
+      {
+        id: 'open-ops',
+        label: '打开 VPS 空间巡检与系统设置',
+        category: '运维',
+        run: () => setOpsOpen(true),
+      },
+      {
+        id: 'flush-all',
+        label: '强制双向 Flush 所有 Mutagen 同步',
+        category: '同步',
+        run: () =>
+          void api
+            .flushSync('_all')
+            .then(() => toast('已 Flush 全部同步会话', 'success'))
+            .catch((e) => toast(e instanceof Error ? e.message : 'Flush 失败', 'error')),
+      },
+      {
+        id: 'refresh-projects',
+        label: '重新扫描本地项目主仓',
+        category: '项目',
+        run: () => void refreshProjects(true).then(() => toast('项目列表已刷新', 'info')),
+      },
+    ];
+    if (selectedThread) {
+      acts.push({
+        id: 'export-md',
+        label: '导出当前会话为 Markdown',
+        category: '会话',
+        run: () => window.open(api.exportThreadUrl(selectedThread.id, 'md'), '_blank'),
+      });
+      if (boot?.platform.localClaudeAvailable) {
+        acts.push({
+          id: 'ai-title',
+          label: 'AI 自动总结当前会话标题',
+          category: '智能化',
+          run: () =>
+            void api
+              .summarizeThread(selectedThread.id)
+              .then((r) => toast(`标题已更新为：${r.title}`, 'success'))
+              .catch((e) => toast(e instanceof Error ? e.message : '生成失败', 'error')),
+        });
+      }
+    }
+    return acts;
+  }, [centerMode, leftCollapsed, rightCollapsed, selectedThread, boot, handleNewThread, refreshProjects, toast]);
+
+  const activeThreadApprovals = pendingApprovals.filter((a) => a.threadId === selectedThreadId);
+
+  if (authRequired) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0b0f17] p-4">
+        <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-[#111827] p-6 shadow-2xl">
+          <div className="mb-4 flex items-center gap-2 text-lg font-semibold text-white">
+            <Lock className="h-5 w-5 text-sky-400" />
+            TailDeck 访问验证
+          </div>
+          <p className="mb-4 text-xs leading-5 text-slate-400">
+            请输入启动终端打印的访问令牌（Token），或直接通过带 <code className="text-sky-300">?token=...</code> 的 Tailscale 链接访问。
+          </p>
+          <input
+            type="password"
+            value={tokenInput}
+            onChange={(e) => setTokenInput(e.target.value)}
+            onKeyDown={async (e) => {
+              if (e.key === 'Enter' && tokenInput.trim()) {
+                try {
+                  await api.login(tokenInput.trim());
+                  await loadBootstrap();
+                } catch {
+                  toast('令牌无效', 'error');
+                }
+              }
+            }}
+            placeholder="粘贴 Access Token"
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-white focus:border-sky-500 focus:outline-none"
+          />
+          <button
+            onClick={async () => {
+              try {
+                await api.login(tokenInput.trim());
+                await loadBootstrap();
+              } catch {
+                toast('令牌无效', 'error');
+              }
+            }}
+            className="mt-3 w-full rounded-lg bg-sky-600 py-2 text-sm font-medium text-white hover:bg-sky-500"
+          >
+            登录工作台
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (loading || !boot) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0b0f17] text-sm text-slate-400">
+        正在加载 TailDeck 跨平台控制面...
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-[#0b0f17] text-slate-100">
+      {/* Top Bar */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-slate-800/90 bg-[#0e1420] px-3">
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setLeftCollapsed((v) => !v)}
+            className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white lg:inline-flex"
+            title="折叠/展开左侧项目栏 (⌘B)"
+          >
+            {leftCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+          </button>
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 shadow">
+            <Sparkles className="h-4 w-4 text-white" />
+          </div>
+          <div className="leading-tight">
+            <div className="text-sm font-bold tracking-tight text-white">TailDeck</div>
+            <div className="hidden font-mono text-[10px] text-slate-400 sm:block">
+              {boot.platform.workstationId} · {boot.platform.os}/{boot.platform.arch}
+            </div>
+          </div>
+
+          {/* Live VPS status pills */}
+          <div className="ml-1.5 hidden items-center gap-1.5 md:flex">
+            {boot.config.hosts.map((h) => {
+              const m = metrics.find((x) => x.hostId === h.id);
+              return (
+                <button
+                  key={h.id}
+                  onClick={() => setOpsOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900/90 px-2.5 py-1 text-[11px] text-slate-300 hover:border-slate-700"
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      m ? (m.online ? 'bg-emerald-400' : 'bg-rose-400') : 'bg-slate-500'
+                    }`}
+                  />
+                  <span className="font-mono">{h.alias}</span>
+                  {m?.diskAvail && <span className="text-slate-400">{m.diskAvail} 剩</span>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right Actions: Cmd+K + Search + Tailscale + Ops + Right toggle */}
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => setPaletteOpen(true)}
+            className="hidden items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/90 px-2.5 py-1 text-xs text-slate-400 hover:border-slate-700 hover:text-slate-200 md:inline-flex"
+            title="打开快捷命令面板 (⌘K)"
+          >
+            <Command className="h-3.5 w-3.5 text-sky-400" />
+            <span>命令面板</span>
+            <kbd className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-slate-300">⌘K</kbd>
+          </button>
+
+          <div className="relative">
+            <div className="flex items-center rounded-lg border border-slate-800 bg-slate-950/90 px-2 py-1 text-xs">
+              <Search className="mr-1.5 h-3.5 w-3.5 text-slate-500" />
+              <input
+                value={searchQuery}
+                onFocus={() => setSearchOpen(true)}
+                onChange={async (e) => {
+                  const val = e.target.value;
+                  setSearchQuery(val);
+                  if (val.trim().length >= 2) {
+                    const res = await api.search(val);
+                    setSearchHits(res.hits);
+                    setSearchOpen(true);
+                  } else {
+                    setSearchHits([]);
+                  }
+                }}
+                placeholder="检索历史..."
+                className="w-24 bg-transparent text-slate-200 placeholder:text-slate-500 focus:outline-none sm:w-36"
+              />
+              {searchQuery && (
+                <button
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSearchHits([]);
+                    setSearchOpen(false);
+                  }}
+                >
+                  <X className="h-3 w-3 text-slate-500" />
+                </button>
+              )}
+            </div>
+            {searchOpen && searchHits.length > 0 && (
+              <div className="absolute right-0 z-40 mt-1.5 max-h-80 w-80 overflow-y-auto rounded-xl border border-slate-700 bg-[#111827] p-1.5 shadow-2xl">
+                {searchHits.map((hit) => (
+                  <button
+                    key={hit.messageId}
+                    onClick={() => {
+                      setSelectedProjectId(hit.projectId);
+                      setSelectedThreadId(hit.threadId);
+                      setSearchOpen(false);
+                      setCenterMode('chat');
+                    }}
+                    className="block w-full rounded-lg p-2 text-left hover:bg-slate-800/80"
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-medium text-sky-300">
+                      <span className="truncate">{hit.threadTitle}</span>
+                      <span className="font-mono text-[10px] text-slate-400">{hit.engine}</span>
+                    </div>
+                    <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-400">{hit.snippet}</div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {boot.tailscaleUrl && (
+            <button
+              onClick={() => {
+                void navigator.clipboard.writeText(boot.tailscaleUrl!);
+                toast('已复制 Tailscale 手机直连链接', 'success');
+              }}
+              className="hidden items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2 py-1.5 text-xs text-slate-300 hover:bg-slate-800 xl:inline-flex"
+              title="复制同 Tailscale 内网访问链接"
+            >
+              <Copy className="h-3.5 w-3.5 text-sky-400" />
+              手机链接
+            </button>
+          )}
+
+          <button
+            onClick={() => setOpsOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/90 bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700"
+          >
+            <HardDrive className="h-3.5 w-3.5 text-emerald-400" />
+            <span className="hidden sm:inline">VPS 与设置</span>
+          </button>
+
+          <button
+            onClick={() => setRightCollapsed((v) => !v)}
+            className="hidden rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white lg:inline-flex"
+            title="折叠/展开右侧 Git 与文件栏"
+          >
+            {rightCollapsed ? <PanelRightOpen className="h-4 w-4" /> : <PanelRightClose className="h-4 w-4" />}
+          </button>
+        </div>
+      </header>
+
+      {/* Main 3-Pane Body */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* LEFT PANE */}
+        {!leftCollapsed && (
+          <aside
+            style={{ width: undefined }}
+            className={`${
+              mobileTab === 'projects' ? 'flex w-full' : 'hidden'
+            } shrink-0 flex-col border-r border-slate-800/80 bg-[#0d121c] lg:flex`}
+          >
+            <div style={{ width: window.innerWidth >= 1024 ? leftWidth : undefined }} className="flex h-full w-full flex-col">
+              {/* Projects header */}
+              <div className="flex items-center justify-between border-b border-slate-800/70 px-3 py-2 text-xs">
+                <span className="font-semibold uppercase tracking-wider text-slate-400">本地项目主仓</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => setNewProjectOpen(true)}
+                    className="inline-flex items-center gap-1 rounded bg-sky-600/90 px-2 py-0.5 text-[11px] text-white hover:bg-sky-500"
+                    title="新建空白项目、从 GitHub 克隆或导入已有本地目录"
+                  >
+                    <Plus className="h-3 w-3" />
+                    新建
+                  </button>
+                  <button
+                    onClick={() => void refreshProjects(true)}
+                    className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                    title="重新扫描本地目录"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="max-h-[44%] space-y-1.5 overflow-y-auto border-b border-slate-800/70 p-2">
+                {projects.length === 0 ? (
+                  <div className="p-2 text-xs text-slate-500">点击上方「+ 新建」创建或导入第一个本地项目。</div>
+                ) : (
+                  projects.map((p) => {
+                    const isSel = p.id === selectedProjectId;
+                    const activeSync = p.syncs[0];
+                    return (
+                      <div
+                        key={p.id}
+                        onClick={() => {
+                          setSelectedProjectId(p.id);
+                          setActiveWorktreePath(undefined);
+                          setActiveWorktreeSlug(undefined);
+                          setMobileTab('chat');
+                        }}
+                        className={`cursor-pointer rounded-lg border p-2 text-xs transition ${
+                          isSel
+                            ? 'border-sky-500/60 bg-sky-500/12'
+                            : 'border-transparent bg-[#111827]/70 hover:border-slate-700/80 hover:bg-[#111827]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <FolderGit2 className={`h-3.5 w-3.5 shrink-0 ${p.isGit ? 'text-sky-400' : 'text-slate-500'}`} />
+                            <span className="truncate font-medium text-slate-100">{p.name}</span>
+                          </div>
+                          {p.dirtyCount > 0 && (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                              {p.dirtyCount}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                          {p.branch && (
+                            <span className="inline-flex items-center gap-0.5">
+                              <GitBranch className="h-2.5 w-2.5" />
+                              {p.branch}
+                            </span>
+                          )}
+                          {!p.isWritable && <span className="rounded bg-rose-500/20 px-1 text-rose-300">只读卷</span>}
+                          {activeSync ? (
+                            <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 text-emerald-300">
+                              <Cloud className="h-2.5 w-2.5" />
+                              {activeSync.hostId.replace('oracle-', '')}
+                            </span>
+                          ) : (
+                            <span className="text-slate-500">未同步</span>
+                          )}
+                        </div>
+
+                        {isSel && p.isWritable && (
+                          <div
+                            className="mt-2 flex flex-wrap items-center gap-1 border-t border-slate-800/80 pt-1.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {!activeSync ? (
+                              <button
+                                onClick={async () => {
+                                  try {
+                                    await api.startSync({
+                                      projectId: p.id,
+                                      hostId: selectedHostId,
+                                      withGit: withGitSync,
+                                    });
+                                    toast(`已开启 Mutagen 同步 → ${selectedHostId}`, 'success');
+                                    await refreshProjects(true);
+                                  } catch (err) {
+                                    toast(err instanceof Error ? err.message : '启动同步失败', 'error');
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 rounded bg-emerald-600/85 px-2 py-0.5 text-[10px] text-white hover:bg-emerald-500"
+                              >
+                                <Cloud className="h-3 w-3" />
+                                开启同步
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  onClick={async () => {
+                                    await api.flushSync(activeSync.name);
+                                    toast('已强制双向 Flush', 'success');
+                                    setGitRefreshTrigger((n) => n + 1);
+                                  }}
+                                  className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-slate-700"
+                                >
+                                  Flush
+                                </button>
+                                <button
+                                  onClick={async () => {
+                                    if (!window.confirm(`停止同步并删除 VPS 临时目录 ${activeSync.remotePath}？`)) return;
+                                    try {
+                                      await api.stopSync(activeSync.name, true);
+                                      toast('已停止同步并清理 VPS 空间', 'success');
+                                      await refreshProjects(true);
+                                      void refreshMetrics();
+                                    } catch (err) {
+                                      toast(err instanceof Error ? err.message : '清理失败', 'error');
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-0.5 rounded bg-rose-950/90 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-800"
+                                >
+                                  <Trash2 className="h-2.5 w-2.5" />
+                                  停同步并清 VPS
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Threads list */}
+              <div className="flex items-center justify-between border-b border-slate-800/70 px-3 py-2 text-xs">
+                <span className="font-semibold uppercase tracking-wider text-slate-400">Agent 会话</span>
+                <button
+                  disabled={!selectedProject || creatingThread}
+                  onClick={() => void handleNewThread()}
+                  className="inline-flex items-center gap-1 rounded bg-sky-600/90 px-2 py-0.5 text-[11px] text-white hover:bg-sky-500 disabled:opacity-40"
+                >
+                  <Plus className="h-3 w-3" />
+                  新会话
+                </button>
+              </div>
+              <div className="min-h-0 flex-1 space-y-1 overflow-y-auto p-2">
+                {projectThreads.length === 0 ? (
+                  <div className="p-2 text-xs text-slate-500">点击「+ 新会话」或直接在下方输入消息自动创建。</div>
+                ) : (
+                  projectThreads.map((t) => {
+                    const host = boot.config.hosts.find((h) => h.id === t.hostId);
+                    const isEditing = editingThreadId === t.id;
+                    return (
+                      <div
+                        key={t.id}
+                        onClick={() => {
+                          if (!isEditing) {
+                            setSelectedThreadId(t.id);
+                            setCenterMode('chat');
+                            setMobileTab('chat');
+                          }
+                        }}
+                        className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-lg px-2.5 py-2 text-xs transition ${
+                          t.id === selectedThreadId ? 'bg-slate-800 text-white' : 'text-slate-300 hover:bg-slate-800/50'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          {isEditing ? (
+                            <input
+                              autoFocus
+                              value={editingTitle}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => setEditingTitle(e.target.value)}
+                              onKeyDown={async (e) => {
+                                if (e.key === 'Enter' && editingTitle.trim()) {
+                                  await api.updateThread(t.id, { title: editingTitle.trim() });
+                                  setEditingThreadId(null);
+                                } else if (e.key === 'Escape') {
+                                  setEditingThreadId(null);
+                                }
+                              }}
+                              onBlur={() => setEditingThreadId(null)}
+                              className="w-full rounded border border-sky-500 bg-slate-950 px-1.5 py-0.5 text-xs text-white focus:outline-none"
+                            />
+                          ) : (
+                            <div
+                              className="flex items-center gap-1.5"
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                setEditingThreadId(t.id);
+                                setEditingTitle(t.title);
+                              }}
+                            >
+                              {t.pinned && <Pin className="h-3 w-3 shrink-0 text-amber-400" />}
+                              {t.running && <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-400" />}
+                              <span className="truncate font-medium">{t.title}</span>
+                            </div>
+                          )}
+                          <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                            <span
+                              className={
+                                t.engine === 'local-claude'
+                                  ? 'text-sky-300'
+                                  : t.engine === 'claude'
+                                    ? 'text-amber-300'
+                                    : 'text-emerald-300'
+                              }
+                            >
+                              {t.engine === 'local-claude' ? '@local-claude' : `@${host?.alias || t.hostId}-${t.engine}`}
+                            </span>
+                            {t.worktreeSlug && (
+                              <span className="rounded bg-slate-900 px-1 text-sky-300">{t.worktreeSlug}</span>
+                            )}
+                          </div>
+                        </div>
+
+                        {!isEditing && (
+                          <div
+                            className="hidden shrink-0 items-center gap-0.5 group-hover:flex"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              onClick={() => void api.updateThread(t.id, { pinned: !t.pinned })}
+                              className={`rounded p-1 hover:bg-slate-700 ${t.pinned ? 'text-amber-400' : 'text-slate-500'}`}
+                              title={t.pinned ? '取消置顶' : '置顶会话'}
+                            >
+                              <Pin className="h-3 w-3" />
+                            </button>
+                            <button
+                              onClick={() => {
+                                setEditingThreadId(t.id);
+                                setEditingTitle(t.title);
+                              }}
+                              className="rounded p-1 text-slate-500 hover:bg-slate-700 hover:text-slate-200"
+                              title="重命名会话"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              onClick={() => {
+                                void api.deleteThread(t.id).then(() => {
+                                  setThreads((prev) => prev.filter((x) => x.id !== t.id));
+                                  if (selectedThreadId === t.id) setSelectedThreadId(null);
+                                });
+                              }}
+                              className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+                              title="删除会话"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </aside>
+        )}
+
+        {/* Left Drag Splitter */}
+        {!leftCollapsed && (
+          <div
+            onPointerDown={(e) => startResize('left', e)}
+            onDoubleClick={() => {
+              setLeftWidth(280);
+              localStorage.setItem('td_left_w', '280');
+            }}
+            className="hidden w-1 cursor-col-resize bg-transparent transition hover:bg-sky-500/50 lg:block"
+            title="拖拽调整宽度（双击复位）"
+          />
+        )}
+
+        {/* CENTER PANE */}
+        <main
+          className={`${
+            mobileTab === 'chat' || mobileTab === 'terminal' ? 'flex' : 'hidden'
+          } min-w-0 flex-1 flex-col bg-[#0b0f17] lg:flex`}
+        >
+          {/* Center Top Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-[#0e1420] px-3 py-2 text-xs">
+            <div className="flex items-center gap-2">
+              <div className="flex rounded-lg border border-slate-800 bg-slate-950 p-0.5">
+                <button
+                  onClick={() => {
+                    setCenterMode('chat');
+                    setMobileTab('chat');
+                  }}
+                  className={`inline-flex items-center gap-1 rounded px-2.5 py-1 transition ${
+                    centerMode === 'chat' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <MessageSquare className="h-3.5 w-3.5" />
+                  @Agent 对话
+                </button>
+                <button
+                  onClick={() => {
+                    setCenterMode('terminal');
+                    setMobileTab('terminal');
+                  }}
+                  className={`inline-flex items-center gap-1 rounded px-2.5 py-1 transition ${
+                    centerMode === 'terminal' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <TerminalIcon className="h-3.5 w-3.5" />
+                  原生终端 / Rex
+                </button>
+              </div>
+              {selectedProject && (
+                <span className="hidden truncate font-mono text-[11px] text-slate-400 xl:inline">
+                  {selectedProject.name}
+                  {activeWorktreeSlug ? ` [${activeWorktreeSlug}]` : ''}
+                  {selectedEngine === 'local-claude' ? (
+                    <span className="ml-1.5 text-sky-300">· 本机直跑</span>
+                  ) : (
+                    <>
+                      {' '}
+                      → <span className="text-sky-300">{activeRemoteCwd || ''}</span>
+                    </>
+                  )}
+                </span>
+              )}
+            </div>
+
+            {selectedThread && centerMode === 'chat' && (
+              <div className="flex items-center gap-1.5">
+                {selectedThread.running && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-300">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
+                    执行中 {elapsedSec}s
+                  </span>
+                )}
+                {boot.platform.localClaudeAvailable && messages.length > 0 && (
+                  <button
+                    onClick={() =>
+                      void api
+                        .summarizeThread(selectedThread.id)
+                        .then((r) => toast(`标题已更新：${r.title}`, 'success'))
+                        .catch((e) => toast(e instanceof Error ? e.message : '总结失败', 'error'))
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+                    title="用本机 DeepSeek Flash 总结会话标题"
+                  >
+                    <Sparkles className="h-3 w-3 text-indigo-400" />
+                    总结标题
+                  </button>
+                )}
+                <a
+                  href={api.exportThreadUrl(selectedThread.id, 'md')}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+                  title="导出会话为 Markdown"
+                >
+                  <Download className="h-3 w-3 text-slate-400" />
+                  导出 MD
+                </a>
+              </div>
+            )}
+          </div>
+
+          {/* Center Body */}
+          {centerMode === 'terminal' ? (
+            <div className="min-h-0 flex-1">
+              <Suspense fallback={<div className="p-6 text-xs text-slate-400">正在加载 xterm.js 终端...</div>}>
+                <TerminalPane
+                  hosts={boot.config.hosts}
+                  initialHostId={selectedHostId}
+                  remoteCwd={activeRemoteCwd}
+                  sessionLabel={selectedProject ? sanitizeSlug(selectedProject.name) : 'taildeck'}
+                />
+              </Suspense>
+            </div>
+          ) : (
+            <div className="relative flex min-h-0 flex-1 flex-col">
+              {/* Pending Approval Banner */}
+              {activeThreadApprovals.length > 0 && (
+                <div className="border-b border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs">
+                  {activeThreadApprovals.map((app) => (
+                    <div key={app.id} className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <ShieldCheck className="h-4 w-4 shrink-0 text-amber-400" />
+                        <div>
+                          <span className="font-semibold text-amber-200">等待权限审批 · {app.toolName}</span>
+                          <div className="font-mono text-[11px] text-amber-100/90">{app.summary}</div>
+                        </div>
+                      </div>
+                      <div className="flex gap-2">
+                        <button
+                          onClick={() => void api.resolveApproval(app.id, true)}
+                          className="inline-flex items-center gap-1 rounded bg-emerald-600 px-3 py-1 font-medium text-white hover:bg-emerald-500"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          批准执行
+                        </button>
+                        <button
+                          onClick={() => void api.resolveApproval(app.id, false)}
+                          className="inline-flex items-center gap-1 rounded bg-rose-600 px-3 py-1 font-medium text-white hover:bg-rose-500"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          拒绝
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Messages Stream */}
+              <div
+                ref={chatScrollRef}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+                  nearBottomRef.current = dist < 90;
+                  if (dist < 90) setShowScrollBottom(false);
+                }}
+                className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4"
+              >
+                {!selectedProject ? (
+                  <div className="mx-auto mt-16 max-w-md text-center text-sm text-slate-400">
+                    在左侧点击「+ 新建」创建或导入本地项目即可开始。
+                  </div>
+                ) : messages.length === 0 && !streamingDraft.text && !streamingDraft.thinking ? (
+                  <div className="mx-auto mt-10 max-w-xl rounded-2xl border border-slate-800/80 bg-[#0f1624] p-5 text-xs text-slate-300">
+                    <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-white">
+                      <Bot className="h-4 w-4 text-sky-400" />
+                      向远端 VPS 或本机派发编码任务
+                    </div>
+                    <p className="leading-5 text-slate-400">
+                      输入框中键入 <code className="text-sky-300">@</code> 可即时补全远端 Agent（如{' '}
+                      <code className="text-amber-300">@dev-claude</code>、
+                      <code className="text-emerald-300">@dev-codex</code>）或项目文件；按{' '}
+                      <kbd className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px]">⌘K</kbd>{' '}
+                      随时打开全局命令面板。远端执行时会自动通过 Mutagen 同步源码并实时回传到本地 Git Diff。
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {messages.map((m) => (
+                      <MessageItem
+                        key={m.id}
+                        m={m}
+                        expanded={Boolean(expandedBlocks[m.id])}
+                        onToggleExpand={handleToggleExpand}
+                        onFileClick={handleFileClick}
+                      />
+                    ))}
+
+                    {/* Isolated live streaming bubble (zero re-renders of history above!) */}
+                    {streamingDraft.thinking && (
+                      <div className="rounded-lg border border-sky-500/20 bg-slate-900/60 px-3 py-2 text-xs text-slate-400">
+                        <div className="mb-1 flex items-center gap-1.5 text-[11px] text-sky-300">
+                          <span className="h-1.5 w-1.5 animate-ping rounded-full bg-sky-400" />
+                          思考中...
+                        </div>
+                        <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap font-mono text-[11px]">
+                          {streamingDraft.thinking}
+                        </pre>
+                      </div>
+                    )}
+                    {streamingDraft.text && (
+                      <div className="rounded-2xl rounded-bl-sm border border-sky-500/30 bg-[#111827] px-4 py-3 text-sm leading-6 text-slate-100">
+                        <MarkdownRenderer content={streamingDraft.text} onFileClick={handleFileClick} />
+                        <span className="ml-1 inline-block h-4 w-1.5 animate-pulse bg-sky-400 align-middle" />
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {showScrollBottom && (
+                <button
+                  onClick={() => scrollToBottom(true)}
+                  className="absolute bottom-36 right-5 z-20 inline-flex items-center gap-1 rounded-full border border-sky-500/40 bg-[#0e1420]/95 px-3 py-1 text-xs text-sky-300 shadow-lg hover:bg-sky-600 hover:text-white"
+                >
+                  <ArrowDown className="h-3.5 w-3.5" />
+                  回到底部
+                </button>
+              )}
+
+              {/* Composer */}
+              <div className="relative border-t border-slate-800/90 bg-[#0e1420] p-3">
+                {/* @ Autocomplete Popover */}
+                {mentionQuery !== null && mentionOptions.length > 0 && (
+                  <div className="absolute bottom-full left-3 right-3 z-40 mb-1.5 max-h-60 overflow-y-auto rounded-xl border border-slate-700 bg-[#111827] p-1.5 shadow-2xl">
+                    <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                      选择 @Agent 或 @项目文件（↑↓ 切换，Enter/Tab 确认）
+                    </div>
+                    {mentionOptions.map((opt, idx) => (
+                      <button
+                        key={`${opt.kind}-${opt.label}`}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applyMentionOption(opt);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                          idx === mentionIndex ? 'bg-sky-600/25 text-white' : 'text-slate-300 hover:bg-slate-800/80'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5 font-mono">
+                          {opt.kind === 'agent' ? (
+                            <Bot className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                          ) : (
+                            <FileCode2 className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                          )}
+                          <span className="truncate">{opt.label}</span>
+                        </span>
+                        <span className="shrink-0 text-[10px] text-slate-400">{opt.detail}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Target chips + policy */}
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {boot.config.hosts.flatMap((h) =>
+                      (['claude', 'codex'] as const).map((eng) => {
+                        const active = selectedHostId === h.id && selectedEngine === eng;
+                        return (
+                          <button
+                            key={`${h.id}-${eng}`}
+                            onClick={() => {
+                              setSelectedHostId(h.id);
+                              setSelectedEngine(eng);
+                              if (h.role === 'prod') setPermissionPolicy('host-approve');
+                            }}
+                            className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] transition ${
+                              active
+                                ? eng === 'claude'
+                                  ? 'bg-amber-500/25 text-amber-200 ring-1 ring-amber-400/60'
+                                  : 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/60'
+                                : 'bg-slate-900 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                            }`}
+                          >
+                            @{h.alias}-{eng}
+                          </button>
+                        );
+                      })
+                    )}
+                    {boot.platform.localClaudeAvailable && (
+                      <button
+                        onClick={() => setSelectedEngine('local-claude')}
+                        title={`在本机直接运行 ${boot.platform.localClaudeModel || 'Claude Code CLI'}（免同步，极速响应）`}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[11px] transition ${
+                          selectedEngine === 'local-claude'
+                            ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/60'
+                            : 'bg-slate-900 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        <Laptop className="h-3 w-3" />
+                        @local-claude
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={permissionPolicy}
+                      onChange={(e) => setPermissionPolicy(e.target.value as PermissionPolicy)}
+                      className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300"
+                    >
+                      <option value="acceptEdits">自动编辑工作区 (推荐)</option>
+                      <option value="host-approve">界面交互审批 (Claude)</option>
+                      <option value="default">保守自动审核</option>
+                      <option value="bypass">完全放行 (慎用)</option>
+                    </select>
+
+                    {selectedEngine !== 'local-claude' && (
+                      <label className="flex items-center gap-1 text-[11px] text-slate-400">
+                        <input
+                          type="checkbox"
+                          checked={withGitSync}
+                          onChange={(e) => setWithGitSync(e.target.checked)}
+                        />
+                        带 .git
+                      </label>
+                    )}
+
+                    <div className="relative">
+                      <button
+                        onClick={() => setShowTemplates((s) => !s)}
+                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+                      >
+                        <BookMarked className="h-3 w-3 text-sky-400" />
+                        模板
+                      </button>
+                      {showTemplates && (
+                        <div className="absolute bottom-8 right-0 z-40 w-80 rounded-xl border border-slate-700 bg-[#111827] p-2 shadow-2xl">
+                          <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-slate-300">
+                            <span>常用 Prompt 模板</span>
+                            <button onClick={() => setShowTemplates(false)}>
+                              <X className="h-3.5 w-3.5 text-slate-500" />
+                            </button>
+                          </div>
+                          <div className="max-h-48 space-y-1 overflow-y-auto">
+                            {templates.map((tpl) => (
+                              <div
+                                key={tpl.id}
+                                className="flex items-center justify-between gap-1 rounded p-1.5 hover:bg-slate-800"
+                              >
+                                <button
+                                  onClick={() => {
+                                    setPrompt(tpl.agentMention ? `${tpl.agentMention} ${tpl.body}` : tpl.body);
+                                    setShowTemplates(false);
+                                  }}
+                                  className="min-w-0 flex-1 text-left"
+                                >
+                                  <div className="truncate font-medium text-slate-200">{tpl.name}</div>
+                                  <div className="truncate text-[10px] text-slate-400">{tpl.body}</div>
+                                </button>
+                                <button
+                                  onClick={async () => {
+                                    const res = await api.deleteTemplate(tpl.id);
+                                    setTemplates(res.templates);
+                                  }}
+                                  className="p-1 text-slate-500 hover:text-rose-400"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                          {prompt.trim() && (
+                            <div className="mt-2 flex gap-1 border-t border-slate-800 pt-2">
+                              <input
+                                value={newTplName}
+                                onChange={(e) => setNewTplName(e.target.value)}
+                                placeholder="把当前输入框存为模板名..."
+                                className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px]"
+                              />
+                              <button
+                                disabled={!newTplName.trim()}
+                                onClick={async () => {
+                                  const res = await api.upsertTemplate({
+                                    name: newTplName,
+                                    category: '自定义',
+                                    body: prompt,
+                                  });
+                                  setTemplates(res.templates);
+                                  setNewTplName('');
+                                  toast('已保存模板', 'success');
+                                }}
+                                className="rounded bg-sky-600 px-2 py-1 text-[11px] text-white disabled:opacity-40"
+                              >
+                                存
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* File attachment chips */}
+                {attachments.length > 0 && (
+                  <div className="mb-2 flex flex-wrap gap-1.5">
+                    {attachments.map((f) => (
+                      <span
+                        key={f}
+                        className="inline-flex items-center gap-1 rounded-md border border-sky-500/30 bg-sky-500/15 px-2 py-0.5 font-mono text-[11px] text-sky-200"
+                      >
+                        <FileCode2 className="h-3 w-3" />
+                        {f}
+                        <button
+                          onClick={() => setAttachments((prev) => prev.filter((x) => x !== f))}
+                          className="ml-0.5 text-sky-300 hover:text-white"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-end gap-2">
+                  <textarea
+                    ref={textareaRef}
+                    rows={3}
+                    value={prompt}
+                    onChange={(e) => handlePromptChange(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (mentionQuery !== null && mentionOptions.length > 0) {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setMentionIndex((i) => (i + 1) % mentionOptions.length);
+                          return;
+                        }
+                        if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setMentionIndex((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
+                          return;
+                        }
+                        if (e.key === 'Enter' || e.key === 'Tab') {
+                          e.preventDefault();
+                          applyMentionOption(mentionOptions[mentionIndex] || mentionOptions[0]);
+                          return;
+                        }
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setMentionQuery(null);
+                          return;
+                        }
+                      }
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleSend();
+                      }
+                    }}
+                    placeholder="输入任务，键入 @ 可补全 Agent 或引用项目文件（⌘/Ctrl + Enter 发送）..."
+                    className="min-h-[68px] flex-1 resize-none rounded-xl border border-slate-700/90 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                  />
+                  {selectedThread?.running ? (
+                    <button
+                      onClick={() => void api.abortThread(selectedThread.id)}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-rose-600 px-4 text-xs font-semibold text-white hover:bg-rose-500"
+                    >
+                      <Square className="h-3.5 w-3.5" />
+                      中止
+                    </button>
+                  ) : (
+                    <button
+                      disabled={!selectedProject || !prompt.trim() || !selectedProject.isWritable}
+                      onClick={() => void handleSend()}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-sky-600 px-4 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-40"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      发送
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </main>
+
+        {/* Right Drag Splitter */}
+        {!rightCollapsed && (
+          <div
+            onPointerDown={(e) => startResize('right', e)}
+            onDoubleClick={() => {
+              setRightWidth(420);
+              localStorage.setItem('td_right_w', '420');
+            }}
+            className="hidden w-1 cursor-col-resize bg-transparent transition hover:bg-sky-500/50 lg:block"
+            title="拖拽调整宽度（双击复位）"
+          />
+        )}
+
+        {/* RIGHT PANE */}
+        {!rightCollapsed && (
+          <section
+            className={`${
+              mobileTab === 'git' ? 'flex w-full' : 'hidden'
+            } shrink-0 flex-col border-l border-slate-800/80 lg:flex`}
+          >
+            <div style={{ width: window.innerWidth >= 1024 ? rightWidth : undefined }} className="flex h-full w-full flex-col">
+              {selectedProject ? (
+                <GitPanel
+                  project={selectedProject}
+                  activeWorktreePath={activeWorktreePath}
+                  hosts={boot.config.hosts}
+                  localRuns={localRuns}
+                  focusFile={focusFile}
+                  onAttachFile={handleAttachFile}
+                  onSelectWorktree={(wtPath, wtSlug) => {
+                    setActiveWorktreePath(wtPath);
+                    setActiveWorktreeSlug(wtSlug);
+                  }}
+                  onRefreshProjects={() => refreshProjects(true)}
+                  onToast={toast}
+                  refreshTrigger={gitRefreshTrigger}
+                />
+              ) : (
+                <div className="p-4 text-xs text-slate-500">选择项目后在此查看本地 Git Diff、文件树与 Worktree。</div>
+              )}
+            </div>
+          </section>
+        )}
+      </div>
+
+      {/* Mobile Bottom Nav */}
+      <nav className="flex h-12 shrink-0 items-center justify-around border-t border-slate-800 bg-[#0e1420] text-[11px] lg:hidden">
+        {[
+          { id: 'projects', label: '项目', icon: FolderGit2 },
+          { id: 'chat', label: '对话', icon: MessageSquare },
+          { id: 'terminal', label: '终端', icon: TerminalIcon },
+          { id: 'git', label: 'Git/文件', icon: GitBranch },
+        ].map((item) => {
+          const Icon = item.icon;
+          const active = mobileTab === item.id;
+          return (
+            <button
+              key={item.id}
+              onClick={() => {
+                setMobileTab(item.id as typeof mobileTab);
+                if (item.id === 'chat') setCenterMode('chat');
+                if (item.id === 'terminal') setCenterMode('terminal');
+              }}
+              className={`flex flex-col items-center gap-0.5 px-4 py-1 ${active ? 'text-sky-400' : 'text-slate-400'}`}
+            >
+              <Icon className="h-4 w-4" />
+              {item.label}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Lazy-loaded Modals */}
+      <Suspense fallback={null}>
+        {paletteOpen && (
+          <CommandPalette
+            open={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            projects={projects.map((p) => ({ id: p.id, name: p.name, branch: p.branch, dirtyCount: p.dirtyCount }))}
+            threads={threads.map((t) => ({
+              id: t.id,
+              title: t.title,
+              projectId: t.projectId,
+              hostId: t.hostId,
+              engine: t.engine,
+            }))}
+            actions={paletteActions}
+            onSelectProject={(projectId) => {
+              setSelectedProjectId(projectId);
+              setActiveWorktreePath(undefined);
+              setActiveWorktreeSlug(undefined);
+              setMobileTab('chat');
+            }}
+            onSelectThread={(projectId, threadId) => {
+              setSelectedProjectId(projectId);
+              setSelectedThreadId(threadId);
+              setCenterMode('chat');
+              setMobileTab('chat');
+            }}
+          />
+        )}
+
+        {newProjectOpen && (
+          <NewProjectModal
+            open={newProjectOpen}
+            onClose={() => setNewProjectOpen(false)}
+            workspaceRoots={boot.config.workspaceRoots}
+            hosts={boot.config.hosts}
+            onCreated={(proj, nextProjects, nextSyncs) => {
+              setProjects(nextProjects);
+              setSyncs(nextSyncs);
+              if (proj) {
+                setSelectedProjectId(proj.id);
+                setActiveWorktreePath(undefined);
+                setActiveWorktreeSlug(undefined);
+                setSelectedThreadId(null);
+                setMobileTab('chat');
+              }
+            }}
+            onToast={toast}
+          />
+        )}
+
+        {opsOpen && (
+          <OpsModal
+            open={opsOpen}
+            onClose={() => setOpsOpen(false)}
+            platform={boot.platform}
+            config={boot.config}
+            tailscaleUrl={boot.tailscaleUrl}
+            metrics={metrics}
+            onRefreshMetrics={refreshMetrics}
+            onConfigUpdated={(cfg) => setBoot((prev) => (prev ? { ...prev, config: cfg } : prev))}
+            onRefreshProjects={() => refreshProjects(true)}
+            onToast={toast}
+          />
+        )}
+      </Suspense>
+
+      {/* Toasts with actionable hints */}
+      <div className="pointer-events-none fixed bottom-16 right-4 z-50 max-w-sm space-y-2 lg:bottom-4">
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={`pointer-events-auto rounded-lg border px-3 py-2 text-xs shadow-xl ${
+              t.level === 'error'
+                ? 'border-rose-500/50 bg-rose-950/95 text-rose-200'
+                : t.level === 'success'
+                  ? 'border-emerald-500/50 bg-emerald-950/95 text-emerald-200'
+                  : 'border-slate-700 bg-slate-900/95 text-slate-200'
+            }`}
+          >
+            <div>{t.message}</div>
+            {t.hint && <div className="mt-1 text-[11px] text-amber-300">{t.hint}</div>}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
