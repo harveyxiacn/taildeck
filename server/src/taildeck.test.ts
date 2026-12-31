@@ -1613,7 +1613,7 @@ const readKilled = () => {
   return fs.readFileSync(statePath, 'utf8').split(/\\s+/).filter(Boolean).map(Number);
 };
 const killed = readKilled();
-if (cmd.includes('ps -Aww')) {
+if (cmd.includes('ps -ww -u')) {
   const lines = fixture.split('\\n').filter((line) => {
     const m = line.trim().match(/^(\\d+)\\s+/);
     return !m || !killed.includes(Number(m[1]));

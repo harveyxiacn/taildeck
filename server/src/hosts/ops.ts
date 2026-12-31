@@ -120,7 +120,7 @@ function processProbe(activeRuns: ActiveRuns): string {
       'fi'
     );
   }
-  lines.push('ps -Aww -o pid=,ppid=,tty=,etime=,pcpu=,pmem=,args=');
+  lines.push('ps -ww -u "$(id -u)" -o pid=,ppid=,tty=,etime=,pcpu=,pmem=,args=');
   return lines.join('\n');
 }
 
