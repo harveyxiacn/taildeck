@@ -23,6 +23,7 @@ import type {
   HostConfig,
   MachineToolScanResult,
   PermissionPolicy,
+  ReasoningEffort,
   ScannedToolStatus,
   UsageAnalyticsSummary,
 } from '@taildeck/shared';
@@ -61,10 +62,14 @@ interface RoleFormState {
   description: string;
   engine: AgentEngine;
   hostId: string;
+  model: string;
+  effort: ReasoningEffort | '';
   permissionPolicy: PermissionPolicy;
   color: RoleColor;
   systemPrompt: string;
 }
+
+const EFFORT_OPTIONS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 const ROLE_COLOR_OPTIONS: Array<{ value: RoleColor; label: string; badge: string; dot: string }> = [
   { value: 'sky', label: '天蓝', badge: 'border-sky-500/40 bg-sky-500/15 text-sky-300', dot: 'bg-sky-400' },
@@ -181,6 +186,8 @@ function makeEmptyRoleForm(hosts: HostConfig[]): RoleFormState {
     description: '',
     engine: 'claude',
     hostId: hosts[0]?.id ?? 'local',
+    model: '',
+    effort: '',
     permissionPolicy: 'acceptEdits',
     color: 'sky',
     systemPrompt: '',
@@ -357,6 +364,8 @@ export const AgentHubModal: React.FC<AgentHubModalProps> = ({
       description: role.description,
       engine: role.engine,
       hostId: role.engine === 'local-claude' ? 'local' : role.hostId,
+      model: role.model ?? '',
+      effort: role.effort ?? '',
       permissionPolicy: role.permissionPolicy,
       color: role.color,
       systemPrompt: role.systemPrompt,
@@ -391,6 +400,8 @@ export const AgentHubModal: React.FC<AgentHubModalProps> = ({
         description: roleForm.description.trim(),
         engine: roleForm.engine,
         hostId: roleForm.engine === 'local-claude' ? 'local' : roleForm.hostId,
+        model: roleForm.model.trim() || undefined,
+        effort: roleForm.effort || undefined,
         permissionPolicy: roleForm.permissionPolicy,
         color: roleForm.color,
         systemPrompt,
@@ -823,6 +834,8 @@ export const AgentHubModal: React.FC<AgentHubModalProps> = ({
                           setRoleForm((f) => ({
                             ...f,
                             engine,
+                            // Model names are engine-specific; a stale one would fail at launch.
+                            model: engine === f.engine ? f.model : '',
                             hostId:
                               engine === 'local-claude'
                                 ? 'local'
@@ -863,6 +876,35 @@ export const AgentHubModal: React.FC<AgentHubModalProps> = ({
                           ))}
                         </select>
                       )}
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-400">指定模型 (model，可选)</span>
+                      <input
+                        value={roleForm.model}
+                        onChange={(e) => setRoleForm((f) => ({ ...f, model: e.target.value }))}
+                        placeholder="claude-opus-5-6 / gpt-6.3-astra，留空继承主机默认"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100 outline-none focus:border-sky-500"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-400">思考强度 (effort)</span>
+                      <select
+                        value={roleForm.effort}
+                        onChange={(e) =>
+                          setRoleForm((f) => ({ ...f, effort: e.target.value as ReasoningEffort | '' }))
+                        }
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100 outline-none focus:border-sky-500"
+                      >
+                        <option value="">继承默认</option>
+                        {EFFORT_OPTIONS.map((level) => (
+                          <option key={level} value={level}>
+                            {level}
+                          </option>
+                        ))}
+                      </select>
                     </label>
                     <label className="space-y-1">
                       <span className="block text-[11px] text-slate-400">权限策略</span>
@@ -957,6 +999,26 @@ export const AgentHubModal: React.FC<AgentHubModalProps> = ({
                               <span>·</span>
                               <span>
                                 权限：<span className="text-slate-200">{permissionLabel(role.permissionPolicy)}</span>
+                              </span>
+                            </div>
+                            <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                              <span
+                                className={`max-w-full break-all rounded border px-1.5 py-0.5 ${
+                                  role.model
+                                    ? 'border-sky-500/35 bg-sky-500/10 text-sky-300'
+                                    : 'border-slate-700 bg-slate-800/60 text-slate-400'
+                                }`}
+                              >
+                                model: {role.model || '继承默认'}
+                              </span>
+                              <span
+                                className={`rounded border px-1.5 py-0.5 ${
+                                  role.effort
+                                    ? 'border-violet-500/35 bg-violet-500/10 text-violet-300'
+                                    : 'border-slate-700 bg-slate-800/60 text-slate-400'
+                                }`}
+                              >
+                                effort: {role.effort || '继承默认'}
                               </span>
                             </div>
                           </div>

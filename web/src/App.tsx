@@ -145,6 +145,11 @@ function upsertThread(list: ThreadRecord[], thread: ThreadRecord): ThreadRecord[
   });
 }
 
+function upsertPipeline(list: PipelineRunRecord[], pipeline: PipelineRunRecord): PipelineRunRecord[] {
+  const exists = list.some((p) => p.id === pipeline.id);
+  return exists ? list.map((p) => (p.id === pipeline.id ? pipeline : p)) : [pipeline, ...list];
+}
+
 function formatImageSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)}KB`;
@@ -586,12 +591,7 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
               prev.map((r) => (r.id === event.runId ? { ...r, status: 'exited', exitCode: event.exitCode } : r))
             );
           } else if (event.type === 'pipeline_updated') {
-            setPipelines((prev) => {
-              const exists = prev.some((p) => p.id === event.pipeline.id);
-              return exists
-                ? prev.map((p) => (p.id === event.pipeline.id ? event.pipeline : p))
-                : [event.pipeline, ...prev];
-            });
+            setPipelines((prev) => upsertPipeline(prev, event.pipeline));
           } else if (event.type === 'port_forwards_updated') {
             setPortForwards(event.forwards);
           } else if (event.type === 'checkpoint_created') {
@@ -660,6 +660,15 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
   const selectedThread = useMemo(
     () => threads.find((t) => t.id === selectedThreadId) || null,
     [threads, selectedThreadId]
+  );
+
+  const orphanAgentCount = useMemo(
+    () =>
+      metrics.reduce(
+        (sum, m) => sum + (m.agentProcesses?.filter((p) => p.orphan).length ?? 0),
+        0
+      ),
+    [metrics]
   );
 
   // Live elapsed timer when active thread is running
@@ -1492,10 +1501,20 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
 
           <button
             onClick={() => setOpsOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/90 bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700"
+            className="relative inline-flex items-center gap-1.5 rounded-lg border border-slate-700/90 bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700"
+            title={
+              orphanAgentCount > 0
+                ? `检测到 ${orphanAgentCount} 个远端孤儿 Agent 进程，点击查看清理`
+                : 'VPS 空间、运维命令与系统设置'
+            }
           >
             <HardDrive className="h-3.5 w-3.5 text-emerald-400" />
             <span className="hidden sm:inline">VPS 与设置</span>
+            {orphanAgentCount > 0 && (
+              <span className="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-600 px-1 font-mono text-[10px] font-bold leading-none text-white shadow ring-2 ring-[#0e1420]">
+                {orphanAgentCount > 99 ? '99+' : orphanAgentCount}
+              </span>
+            )}
           </button>
 
           <button
@@ -2692,9 +2711,7 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
             hosts={boot.config.hosts}
             roles={roles}
             pipelines={pipelines}
-            onPipelineCreated={(pipeline) =>
-              setPipelines((prev) => (prev.some((p) => p.id === pipeline.id) ? prev : [pipeline, ...prev]))
-            }
+            onPipelineCreated={(pipeline) => setPipelines((prev) => upsertPipeline(prev, pipeline))}
             onOpenThread={(threadId) => {
               setSelectedThreadId(threadId);
               setCenterMode('chat');

@@ -40,6 +40,27 @@ export interface RemoteWorkspaceEntry {
   sizeKb: number;
 }
 
+export interface RemoteAgentProcess {
+  pid: number;
+  ppid: number;
+  engine: 'claude' | 'codex';
+  elapsed: string;
+  cpuPct: number;
+  memPct: number;
+  command: string;
+  managedByTailDeck: boolean;
+  orphan: boolean;
+  threadId?: string;
+}
+
+export interface RemoteProcessKillResult {
+  hostId: string;
+  requested: number[];
+  killed: number[];
+  skipped: Array<{ pid: number; reason: string }>;
+  remaining: RemoteAgentProcess[];
+}
+
 export interface HostMetrics {
   hostId: string;
   online: boolean;
@@ -57,6 +78,7 @@ export interface HostMetrics {
   codexVersion?: string;
   rexReachable?: boolean;
   remoteWorkspaces: RemoteWorkspaceEntry[];
+  agentProcesses?: RemoteAgentProcess[];
   checkedAt: string;
   error?: string;
 }
@@ -261,6 +283,7 @@ export interface PipelineStepSpec {
   engine: AgentEngine;
   model?: string;
   effort?: ReasoningEffort;
+  parallelGroup?: string;
   promptTemplate: string;
   permissionPolicy?: PermissionPolicy;
 }
@@ -271,6 +294,7 @@ export interface PipelineRunStep extends PipelineStepSpec {
   outputSummary?: string;
   startedAt?: string;
   finishedAt?: string;
+  durationMs?: number;
 }
 
 export interface PipelineRunRecord {

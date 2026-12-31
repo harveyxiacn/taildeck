@@ -26,6 +26,8 @@ import type {
   ProjectMemoryRecord,
   PromptTemplate,
   ReasoningEffort,
+  RemoteAgentProcess,
+  RemoteProcessKillResult,
   SearchHit,
   SyncBackendMode,
   SyncSessionInfo,
@@ -768,6 +770,22 @@ export const api = {
   }) => request<{ pipeline: PipelineRunRecord }>('/api/pipelines/run', { method: 'POST', body: JSON.stringify(body) }),
   abortPipeline: (id: string) =>
     request<{ aborted: boolean }>(`/api/pipelines/${encodeURIComponent(id)}/abort`, { method: 'POST', body: '{}' }),
+  retryPipeline: (id: string) =>
+    request<{ pipeline: PipelineRunRecord }>(`/api/pipelines/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+      body: '{}',
+    }),
+
+  // v0.3 Remote Agent Process Guardian
+  listHostProcesses: (hostId: string) =>
+    request<{ hostId: string; processes: RemoteAgentProcess[] }>(
+      `/api/hosts/${encodeURIComponent(hostId)}/processes`
+    ),
+  killHostProcesses: (hostId: string, body: { pids?: number[]; killOrphansOnly?: boolean }) =>
+    request<{ result: RemoteProcessKillResult; metrics?: HostMetrics }>(
+      `/api/hosts/${encodeURIComponent(hostId)}/processes/kill`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
 
   // v0.2 Port Forward Manager
   listPorts: () => request<{ forwards: PortForwardInfo[] }>('/api/ports'),

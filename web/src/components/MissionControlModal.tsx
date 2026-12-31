@@ -7,10 +7,12 @@ import {
   Clock,
   ExternalLink,
   FileDown,
+  GitFork,
   Layers,
   Pin,
   Play,
   Plus,
+  RotateCcw,
   Sparkles,
   Square,
   Trash2,
@@ -24,8 +26,48 @@ import type {
   PipelineStepSpec,
   ProjectInfo,
   ProjectMemoryRecord,
+  ReasoningEffort,
 } from '@taildeck/shared';
 import { api } from '../api';
+
+const EFFORT_OPTIONS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const DEFAULT_PARALLEL_GROUP = 'council';
+
+type PipelinePreset = 'arch-code-review' | 'code-review-fix' | 'quick-check' | 'council';
+
+interface ParallelInfo {
+  group: string;
+  isFirst: boolean;
+  size: number;
+}
+
+/** Only consecutive steps sharing a group run together, so sizes are counted per contiguous run. */
+function getParallelInfo(steps: PipelineStepSpec[]): ParallelInfo[] {
+  const groups = steps.map((s) => s.parallelGroup?.trim() || '');
+  return groups.map((group, idx) => {
+    if (!group) return { group, isFirst: false, size: 0 };
+    let start = idx;
+    while (start > 0 && groups[start - 1] === group) start--;
+    let end = idx;
+    while (end < groups.length - 1 && groups[end + 1] === group) end++;
+    return { group, isFirst: start === idx, size: end - start + 1 };
+  });
+}
+
+/** Step ids back the {{step_<id>_output}} placeholder, so they must stay unique after deletions. */
+function nextStepId(steps: PipelineStepSpec[]): string {
+  const used = new Set(steps.map((s) => s.id));
+  let n = steps.length + 1;
+  while (used.has(`step-${n}`)) n++;
+  return `step-${n}`;
+}
+
+function formatStepDuration(ms: number): string {
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const total = Math.round(seconds);
+  return `${Math.floor(total / 60)}m ${total % 60}s`;
+}
 
 export interface MissionControlModalProps {
   open: boolean;
@@ -76,7 +118,7 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
   );
 
   const buildPresetSteps = useCallback(
-    (preset: 'arch-code-review' | 'code-review-fix' | 'quick-check'): PipelineStepSpec[] => {
+    (preset: PipelinePreset): PipelineStepSpec[] => {
       const archRole = findRoleBySlug('architect');
       const coderRole = findRoleBySlug('coder');
       const reviewerRole = findRoleBySlug('reviewer');
@@ -150,10 +192,55 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
         ];
       }
 
+      if (preset === 'council') {
+        const readOnly = '本步骤与其他评审并行执行，只输出结论，不要修改任何文件。';
+        return [
+          {
+            id: 'step-1',
+            label: '架构与体验审视',
+            roleId: archRole?.id,
+            hostId: archRole?.hostId || defaultHostId,
+            engine: archRole?.engine || 'claude',
+            parallelGroup: DEFAULT_PARALLEL_GROUP,
+            promptTemplate: `请从整体架构、模块边界与用户体验角度审视以下目标，给出推荐方案、取舍理由与改动清单。${readOnly}\n\n{{goal}}`,
+            permissionPolicy: 'default',
+          },
+          {
+            id: 'step-2',
+            label: '底层与边界审视',
+            roleId: reviewerRole?.id,
+            hostId: reviewerRole?.hostId || defaultHostId,
+            engine: reviewerRole?.engine || 'codex',
+            parallelGroup: DEFAULT_PARALLEL_GROUP,
+            promptTemplate: `请从底层实现、并发、错误处理、安全与边界条件角度审视以下目标，列出风险点与对应的最小处理方案。${readOnly}\n\n{{goal}}`,
+            permissionPolicy: 'default',
+          },
+          {
+            id: 'step-3',
+            label: '本机 Claude 方案核对',
+            hostId: 'local',
+            engine: 'local-claude',
+            parallelGroup: DEFAULT_PARALLEL_GROUP,
+            promptTemplate: `请对照当前代码核对以下目标的可行性，指出现有实现中可复用的部分、容易遗漏的改动点与验证方法。${readOnly}\n\n{{goal}}`,
+            permissionPolicy: 'default',
+          },
+          {
+            id: 'step-4',
+            label: '汇总结论并落地',
+            roleId: coderRole?.id,
+            hostId: coderRole?.hostId || defaultHostId,
+            engine: coderRole?.engine || 'claude',
+            promptTemplate:
+              '请综合下方各方评审意见：先说明采纳与舍弃的要点及理由，再落地实现并运行编译/测试验证。\n\n【总目标】\n{{goal}}\n\n【各方评审】\n{{all_outputs}}',
+            permissionPolicy: coderRole?.permissionPolicy || 'acceptEdits',
+          },
+        ];
+      }
+
       return [
         {
           id: 'step-1',
-          label: fastRole ? `${fastRole.name}速查` : '单步快速验证',
+          label: fastRole? `${fastRole.name}速查` : '单步快速验证',
           roleId: fastRole?.id,
           hostId: fastRole?.hostId || defaultHostId,
           engine: fastRole?.engine || 'claude',
@@ -170,6 +257,8 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
   const [injectMemory, setInjectMemory] = useState(true);
   const [steps, setSteps] = useState<PipelineStepSpec[]>(() => buildPresetSteps('code-review-fix'));
   const [startingPipe, setStartingPipe] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const parallelInfo = useMemo(() => getParallelInfo(steps), [steps]);
 
   // Project Memory state
   const [memories, setMemories] = useState<ProjectMemoryRecord[]>([]);
@@ -230,7 +319,40 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
       hostId: role.hostId,
       engine: role.engine,
       permissionPolicy: role.permissionPolicy,
+      // Model names are engine-specific, so drop an override that no longer applies.
+      ...(steps[index].engine !== role.engine ? { model: undefined } : {}),
     });
+  };
+
+  const toggleParallel = (index: number) => {
+    if (parallelInfo[index].group) {
+      updateStep(index, { parallelGroup: undefined });
+      return;
+    }
+    const neighbour = parallelInfo[index - 1]?.group || parallelInfo[index + 1]?.group;
+    updateStep(index, { parallelGroup: neighbour || DEFAULT_PARALLEL_GROUP });
+  };
+
+  const inheritedModelSettings = (step: PipelineStepSpec): { model?: string; effort?: ReasoningEffort } => {
+    const role = step.roleId ? roles.find((r) => r.id === step.roleId) : undefined;
+    const host = hosts.find((h) => h.id === step.hostId);
+    const hostModel = step.engine === 'claude' ? host?.claudeModel : step.engine === 'codex' ? host?.codexModel : undefined;
+    const hostEffort =
+      step.engine === 'claude' ? host?.claudeEffort : step.engine === 'codex' ? host?.codexEffort : undefined;
+    return { model: role?.model || hostModel, effort: role?.effort || hostEffort };
+  };
+
+  const handleRetryPipeline = async (pipeline: PipelineRunRecord) => {
+    setRetryingId(pipeline.id);
+    try {
+      const res = await api.retryPipeline(pipeline.id);
+      onPipelineCreated(res.pipeline);
+      onToast(`流水线「${res.pipeline.name}」已从中断处续跑`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '续跑流水线失败', 'error');
+    } finally {
+      setRetryingId(null);
+    }
   };
 
   const handleRunPipeline = async () => {
@@ -242,12 +364,16 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
         worktreePath: activeWorktreePath,
         name: pipeName.trim() || '多 Agent 协作流水线',
         userGoal: userGoal.trim(),
-        steps,
+        steps: steps.map((s) => ({
+          ...s,
+          parallelGroup: s.parallelGroup?.trim() || undefined,
+          model: s.model?.trim() || undefined,
+        })),
         injectMemory,
       });
       onPipelineCreated(res.pipeline);
       setUserGoal('');
-      onToast(`流水线「${res.pipeline.name}」已启动，正在按角色顺序执行`, 'success');
+      onToast(`流水线「${res.pipeline.name}」已启动`, 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : '启动流水线失败', 'error');
     } finally {
@@ -319,7 +445,7 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
             <div>
               <h2 className="text-sm font-semibold text-white">Mission Control · {project.name}</h2>
               <p className="text-[11px] text-slate-400">
-                用你定义的 Agent 角色编排串行协作流水线，并用 Project Memory 跨会话持久化项目决策
+                用你定义的 Agent 角色编排串行 / 并行协作流水线，并用 Project Memory 跨会话持久化项目决策
               </p>
             </div>
           </div>
@@ -392,6 +518,16 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
                   >
                     单步速查
                   </button>
+                  <button
+                    onClick={() => {
+                      setPipeName('三方并行评审 → 汇总落地');
+                      setSteps(buildPresetSteps('council'));
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] text-cyan-200 hover:border-cyan-400"
+                  >
+                    <GitFork className="h-3 w-3" />
+                    三方并行评审 → 汇总落地
+                  </button>
                 </div>
 
                 <div className="rounded-xl border border-slate-800 bg-[#111827] p-3.5 space-y-3">
@@ -437,7 +573,7 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
                           setSteps((prev) => [
                             ...prev,
                             {
-                              id: `step-${prev.length + 1}`,
+                              id: nextStepId(prev),
                               label: `步骤 ${prev.length + 1}`,
                               hostId: defaultHostId,
                               engine: 'claude',
@@ -453,8 +589,34 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
                       </button>
                     </div>
 
+                    <div className="text-[11px] leading-5 text-slate-400">
+                      提示词占位符：<code className="text-violet-300">{'{{goal}}'}</code> 总目标、
+                      <code className="text-violet-300">{'{{prev_output}}'}</code> 上一步输出、
+                      <code className="text-violet-300">{'{{all_outputs}}'}</code> 此前全部输出、
+                      <code className="text-violet-300">{'{{step_<id>_output}}'}</code> 指定步骤输出。
+                      相邻且并行组同名的步骤会同时执行，组内互相看不到输出。
+                    </div>
+
                     {steps.map((step, idx) => (
-                      <div key={step.id} className="rounded-lg border border-slate-800 bg-[#0b101b] p-2.5 space-y-2">
+                      <div
+                        key={step.id}
+                        className={`rounded-lg border border-slate-800 bg-[#0b101b] p-2.5 space-y-2 ${
+                          parallelInfo[idx].group ? 'border-l-4 border-l-cyan-500' : ''
+                        }`}
+                      >
+                        {parallelInfo[idx].isFirst && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                            <span className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 font-medium text-cyan-200">
+                              <GitFork className="h-3 w-3" />
+                              并行组: {parallelInfo[idx].group}
+                            </span>
+                            {parallelInfo[idx].size > 1 ? (
+                              <span className="text-slate-400">{parallelInfo[idx].size} 个步骤同时执行</span>
+                            ) : (
+                              <span className="text-amber-300">组内仅 1 步，等同串行；请让相邻步骤加入同名组</span>
+                            )}
+                          </div>
+                        )}
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="flex h-5 w-5 items-center justify-center rounded-full bg-violet-500/20 font-mono text-[10px] font-bold text-violet-300">
                             {idx + 1}
@@ -503,7 +665,9 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
                             </select>
                             <select
                               value={step.engine}
-                              onChange={(e) => updateStep(idx, { engine: e.target.value as AgentEngine })}
+                              onChange={(e) =>
+                                updateStep(idx, { engine: e.target.value as AgentEngine, model: undefined })
+                              }
                               className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-200"
                             >
                               <option value="claude">claude</option>
@@ -513,11 +677,72 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
                           </div>
                         )}
 
+                        <div className="grid grid-cols-2 gap-2 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1.4fr)_auto]">
+                          <div className="col-span-2 flex min-w-0 sm:col-span-1">
+                            <input
+                              value={step.parallelGroup || ''}
+                              onChange={(e) => updateStep(idx, { parallelGroup: e.target.value || undefined })}
+                              placeholder="并行组（空=串行）"
+                              aria-label={`步骤 ${idx + 1} 并行组`}
+                              autoCapitalize="none"
+                              spellCheck={false}
+                              className="w-full min-w-0 rounded-l border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-cyan-200 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => toggleParallel(idx)}
+                              className={`shrink-0 rounded-r border border-l-0 border-slate-700 px-2 py-1 text-[11px] ${
+                                parallelInfo[idx].group
+                                  ? 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                                  : 'bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20'
+                              }`}
+                            >
+                              {parallelInfo[idx].group ? '改为串行' : '加入并行组'}
+                            </button>
+                          </div>
+                          <input
+                            value={step.model || ''}
+                            onChange={(e) => updateStep(idx, { model: e.target.value || undefined })}
+                            placeholder={`模型: ${inheritedModelSettings(step).model || '继承默认'}`}
+                            title="模型覆盖，留空继承角色 / 主机默认"
+                            aria-label={`步骤 ${idx + 1} 模型覆盖`}
+                            autoCapitalize="none"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            className="min-w-0 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-violet-500 focus:outline-none"
+                          />
+                          <select
+                            value={step.effort || ''}
+                            onChange={(e) =>
+                              updateStep(idx, { effort: (e.target.value as ReasoningEffort | '') || undefined })
+                            }
+                            title="思考强度"
+                            aria-label={`步骤 ${idx + 1} 思考强度`}
+                            className="min-w-0 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200"
+                          >
+                            <option value="">
+                              {inheritedModelSettings(step).effort
+                                ? `默认 (${inheritedModelSettings(step).effort})`
+                                : '默认'}
+                            </option>
+                            {EFFORT_OPTIONS.map((level) => (
+                              <option key={level} value={level}>
+                                {level}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="text-[10px] text-slate-500">
+                          后续步骤引用本步输出：
+                          <code className="select-all break-all text-slate-400">{`{{step_${step.id}_output}}`}</code>
+                        </div>
+
                         <textarea
                           rows={2}
                           value={step.promptTemplate}
                           onChange={(e) => updateStep(idx, { promptTemplate: e.target.value })}
-                          placeholder="支持 {{goal}} 与 {{prev_output}} 占位符"
+                          placeholder="支持 {{goal}}、{{prev_output}}、{{all_outputs}}、{{step_<id>_output}} 占位符"
                           className="w-full resize-none rounded border border-slate-800 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-300 focus:border-violet-500 focus:outline-none"
                         />
                       </div>
@@ -575,13 +800,26 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
                               中止
                             </button>
                           )}
+                          {(p.status === 'failed' || p.status === 'aborted') && (
+                            <button
+                              type="button"
+                              disabled={retryingId !== null}
+                              onClick={() => void handleRetryPipeline(p)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded bg-violet-600 px-2 py-1 text-[10px] font-medium text-white hover:bg-violet-500 disabled:opacity-50"
+                            >
+                              <RotateCcw className={`h-2.5 w-2.5 ${retryingId === p.id ? 'animate-spin' : ''}`} />
+                              {retryingId === p.id ? '续跑中...' : '从中断处续跑'}
+                            </button>
+                          )}
                         </div>
 
                         <div className="mt-2.5 space-y-1.5">
                           {p.steps.map((st, sIdx) => (
                             <div
                               key={st.id}
-                              className="rounded-lg border border-slate-800/80 bg-[#0b101b] px-2.5 py-2"
+                              className={`rounded-lg border border-slate-800/80 bg-[#0b101b] px-2.5 py-2 ${
+                                st.parallelGroup ? 'border-l-4 border-l-cyan-500' : ''
+                              }`}
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex min-w-0 items-center gap-1.5">
@@ -614,6 +852,27 @@ export const MissionControlModal: React.FC<MissionControlModalProps> = ({
                                   </button>
                                 )}
                               </div>
+                              {(st.parallelGroup || st.model || st.effort || st.durationMs !== undefined) && (
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                                  {st.parallelGroup && (
+                                    <span className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-cyan-200">
+                                      <GitFork className="h-2.5 w-2.5" />
+                                      并行组: {st.parallelGroup}
+                                    </span>
+                                  )}
+                                  {(st.model || st.effort) && (
+                                    <span className="break-all rounded border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-violet-300">
+                                      {[st.model, st.effort].filter(Boolean).join(' · ')}
+                                    </span>
+                                  )}
+                                  {st.durationMs !== undefined && (
+                                    <span className="inline-flex items-center gap-1 text-slate-400">
+                                      <Clock className="h-2.5 w-2.5" />
+                                      {formatStepDuration(st.durationMs)}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                               {st.outputSummary && (
                                 <div className="mt-1 line-clamp-2 text-[11px] text-slate-400">{st.outputSummary}</div>
                               )}

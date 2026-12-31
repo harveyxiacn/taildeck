@@ -132,8 +132,18 @@ async function main() {
   }, 30000);
   hubTimer.unref();
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     if (hubTimer) clearInterval(hubTimer);
+    try {
+      // Abort active remote claude/codex runs (kills remote process trees) before exiting
+      // so closing TailDeck never leaves billable agents running on VPS hosts.
+      await ctx.dispatcher.abortAll();
+    } catch (err) {
+      console.warn('Aborting remote runs during shutdown failed:', err instanceof Error ? err.message : String(err));
+    }
     await ctx.close();
     process.exit(0);
   };

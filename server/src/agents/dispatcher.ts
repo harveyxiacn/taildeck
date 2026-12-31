@@ -62,6 +62,60 @@ export function quoteRemotePath(remotePath: string): string {
   return shQuote(remotePath);
 }
 
+export function wrapRemoteCommandWithPidFile(remoteCmd: string, pidFile: string): string {
+  // Keep a foreground supervisor even for an explicit exec/exit in remoteCmd.
+  const script = [
+    `td_file=${shQuote(pidFile)}`,
+    `(umask 077; set -C; printf '%s\\n' "$$" > "$td_file") || exit 1`,
+    `trap 'rm -f -- "$td_file"' EXIT`,
+    '(',
+    remoteCmd,
+    ')',
+  ].join('\n');
+  return `sh -c ${shQuote(script)}`;
+}
+
+function remoteCleanupCommand(pidFile: string): string {
+  // A stale PID or a replaced file must never authorize killing an unrelated tree.
+  // Snapshot descendants before TERM since bash | tee may exit and orphan the CLI.
+  return [
+    'export LC_ALL=C',
+    `file=${shQuote(pidFile)}`,
+    'for n in 1 2 3 4 5; do [ -s "$file" ] && break; sleep 0.1; done',
+    '[ -f "$file" ] && [ ! -L "$file" ] || exit 0',
+    'IFS= read -r pid < "$file" || exit 1',
+    'case "$pid" in ""|0*|*[!0-9]*) exit 1;; esac',
+    '[ "$pid" -gt 1 ] && [ "$pid" -le 2147483647 ] || exit 1',
+    `marker=${shQuote("sh -c td_file=" + shQuote(pidFile))}`,
+    'is_wrapper() { case "$(ps -ww -p "$pid" -o args=)" in "$marker"*|/bin/"$marker"*|/usr/bin/"$marker"*) return 0;; *) return 1;; esac; }',
+    'is_wrapper || exit 1',
+    `children=$(ps -A -o pid=,ppid=,lstart= | awk -v root="$pid" '
+      { parent[$1]=$2; birth[$1]=$3 $4 $5 $6 $7 }
+      END {
+        for (p in parent) {
+          for (a=parent[p]; a>1 && a in parent; a=parent[a]) {
+            if (a==root) { print p ":" birth[p]; break }
+            if (parent[a]==a) break
+          }
+        }
+      }')`,
+    'signal_children() {',
+    '  for entry in $children; do',
+    '    child=${entry%%:*}',
+    '    born=$(ps -p "$child" -o lstart= 2>/dev/null | tr -d "[:space:]")',
+    '    [ -n "$born" ] && [ "$born" = "${entry#*:}" ] && kill "-$1" "$child" 2>/dev/null',
+    '  done',
+    '}',
+    'is_wrapper || exit 1',
+    'signal_children TERM',
+    'if is_wrapper; then pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null; fi',
+    'sleep 1',
+    'signal_children KILL',
+    'if is_wrapper; then pkill -KILL -P "$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null; fi',
+    'rm -f -- "$file"',
+  ].join('\n');
+}
+
 export function buildRemoteWalBootstrap(threadId: string, remoteStateRoot?: string): string {
   const safeId = threadId.replace(/[^a-zA-Z0-9._-]+/g, '-') || 'run';
   const fileName = `${safeId}.jsonl`;
@@ -231,6 +285,8 @@ interface ActiveExecution {
   startedAt: number;
   lastModel?: string;
   remoteLogPath?: string;
+  remotePidFile?: string;
+  remoteHost?: HostConfig;
   workspaceRoot?: string;
   agentStarted: boolean;
   bytesRead: number;
@@ -290,6 +346,7 @@ interface PendingApprovalInternal {
 
 export class AgentDispatcher {
   private readonly active = new Map<string, ActiveExecution>();
+  private readonly remoteCleanups = new Set<Promise<void>>();
   private readonly approvals = new Map<string, PendingApprovalInternal>();
   private readonly completionWaiters = new Map<string, Array<() => void>>();
 
@@ -361,10 +418,49 @@ export class AgentDispatcher {
   abort(threadId: string): boolean {
     const exec = this.active.get(threadId);
     if (!exec) return false;
+    if (exec.aborted) return true;
     exec.aborted = true;
+    if (exec.remoteHost && exec.remotePidFile) {
+      const cleanup = this.cleanupRemoteRun(exec.remoteHost, exec.remotePidFile)
+        .catch((err) => console.warn('远端 Agent 中止失败', threadId, err));
+      this.remoteCleanups.add(cleanup);
+      void cleanup.finally(() => this.remoteCleanups.delete(cleanup));
+    }
     exec.abortController.abort();
     exec.child?.kill('SIGTERM');
     return true;
+  }
+
+  private async cleanupRemoteRun(host: HostConfig, pidFile: string): Promise<void> {
+    const ssh = discoverBinaries().ssh;
+    if (!ssh) throw new Error('未找到 ssh 可执行文件');
+    const result = await execSshControl(ssh, host.sshHost, remoteCleanupCommand(pidFile), {
+      connectTimeoutSec: 2,
+      timeoutMs: 3800,
+    });
+    if (result.code !== 0) throw new Error(result.stderr || '无法确认远端进程身份或退出状态');
+  }
+
+  async abortAll(): Promise<void> {
+    for (const id of this.active.keys()) this.abort(id);
+    if (!this.remoteCleanups.size) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all(this.remoteCleanups),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, 4000); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  getActiveRemoteRuns(hostId?: string): Array<{
+    threadId: string; hostId: string; engine: AgentEngine; remotePidFile?: string;
+  }> {
+    return [...this.active.values()]
+      .filter((run) => run.remoteHost && (hostId === undefined || run.hostId === hostId))
+      .map(({ threadId, hostId, engine, remotePidFile }) => ({ threadId, hostId, engine, remotePidFile }));
   }
 
   private emitMessage(
@@ -568,6 +664,7 @@ export class AgentDispatcher {
       child: null,
       threadId: existing.id,
       hostId: targetHostId,
+      remoteHost: host ?? undefined,
       engine: targetEngine,
       aborted: false,
       abortController: new AbortController(),
@@ -855,6 +952,10 @@ export class AgentDispatcher {
 
       checkpoint = await this.maybeCreateCheckpoint(thread, `执行前快照: ${checkpointLabel}`);
 
+      if (execEntry.aborted) {
+        await this.cleanupOrphanCheckpoint(checkpoint);
+        return;
+      }
       const finalPrompt =
         localImages.length > 0
           ? `[附加截图路径，可使用读取工具查看]\n${localImages.map((p) => `- ${p}`).join('\n')}\n\n${prompt}`
@@ -1078,6 +1179,10 @@ export class AgentDispatcher {
       // Create checkpoint only after sync and preflight checks succeed to avoid orphan refs on early failures
       checkpoint = await this.maybeCreateCheckpoint(thread, `执行前快照: ${checkpointLabel}`);
 
+      if (execEntry.aborted) {
+        await this.cleanupOrphanCheckpoint(checkpoint);
+        return;
+      }
       const useBidirectionalClaude = thread.engine === 'claude' && thread.permissionPolicy === 'host-approve';
       const remoteCmd =
         thread.engine === 'claude'
@@ -1103,9 +1208,11 @@ export class AgentDispatcher {
               effort: thread.effort,
             });
 
+      execEntry.remotePidFile = `/tmp/taildeck-agent-${crypto.randomBytes(16).toString('hex')}.pid`;
+      const wrapped = wrapRemoteCommandWithPidFile(remoteCmd, execEntry.remotePidFile);
       const child = spawn(
         sshBin,
-        buildSshArgs(host.sshHost, remoteCmd, { mode: 'stream', connectTimeoutSec: 15 }),
+        buildSshArgs(host.sshHost, wrapped, { mode: 'stream', connectTimeoutSec: 15 }),
         {
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,

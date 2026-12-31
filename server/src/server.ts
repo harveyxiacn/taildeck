@@ -313,23 +313,31 @@ export async function createTailDeckServer(options: {
     if (!body.sshHost || !body.label) {
       return reply.code(400).send({ error: 'sshHost 和 label 不能为空' });
     }
+    const id = body.id ? sanitizeSlug(body.id) : sanitizeSlug(body.sshHost);
+    const existing = body.id ? configManager.get().hosts.find((h) => h.id === id) : undefined;
     const host: HostConfig = {
-      id: body.id ? sanitizeSlug(body.id) : sanitizeSlug(body.sshHost),
+      id,
       label: body.label.trim(),
       alias: sanitizeSlug(body.alias || body.sshHost),
       sshHost: body.sshHost.trim(),
       user: (body.user || 'ubuntu').trim(),
       role: body.role === 'prod' ? 'prod' : 'dev',
-      remoteDevRoot: (body.remoteDevRoot || '~/dev-tmp').trim(),
-      remoteStateRoot: body.remoteStateRoot?.trim() || undefined,
+      remoteDevRoot:
+        typeof body.remoteDevRoot === 'string' && body.remoteDevRoot.trim()
+          ? body.remoteDevRoot.trim()
+          : existing?.remoteDevRoot ?? '~/dev-tmp',
+      remoteStateRoot:
+        body.remoteStateRoot !== undefined
+          ? body.remoteStateRoot?.trim() || undefined
+          : existing?.remoteStateRoot,
       defaultEngine: body.defaultEngine === 'codex' ? 'codex' : 'claude',
       claudeModel: body.claudeModel?.trim() || undefined,
       claudeEffort: body.claudeEffort || undefined,
       codexModel: body.codexModel?.trim() || undefined,
       codexEffort: body.codexEffort || undefined,
-      rexEnabled: body.rexEnabled !== false,
-      notes: body.notes?.trim() || '',
-      opsCommands: Array.isArray(body.opsCommands) ? body.opsCommands : [],
+      rexEnabled: typeof body.rexEnabled === 'boolean' ? body.rexEnabled : existing?.rexEnabled ?? true,
+      notes: typeof body.notes === 'string' ? body.notes.trim() : existing?.notes ?? '',
+      opsCommands: Array.isArray(body.opsCommands) ? body.opsCommands : existing?.opsCommands ?? [],
     };
     const cfg = configManager.upsertHost(host);
     return { host, hosts: cfg.hosts };
@@ -345,12 +353,42 @@ export async function createTailDeckServer(options: {
   // Host metrics & Ops
   app.get('/api/hosts/metrics', { preHandler: requireAuth }, async () => {
     const hosts = configManager.get().hosts;
-    const results = await Promise.all(hosts.map((h) => ops.probeMetrics(h)));
+    const results = await Promise.all(
+      hosts.map((h) => ops.probeMetrics(h, dispatcher.getActiveRemoteRuns(h.id)))
+    );
     for (const m of results) {
       metricsCache.set(m.hostId, m);
       broadcast({ type: 'host_metrics', metrics: m });
     }
     return { metrics: results };
+  });
+
+  app.get('/api/hosts/:id/processes', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const host = configManager.get().hosts.find((h) => h.id === id);
+    if (!host) return reply.code(404).send({ error: '主机不存在' });
+    const processes = await ops.listAgentProcesses(host, dispatcher.getActiveRemoteRuns(host.id));
+    return { hostId: host.id, processes };
+  });
+
+  app.post('/api/hosts/:id/processes/kill', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body || {}) as { pids?: number[]; killOrphansOnly?: boolean };
+    const host = configManager.get().hosts.find((h) => h.id === id);
+    if (!host) return reply.code(404).send({ error: '主机不存在' });
+    const result = await ops.killAgentProcesses(host, {
+      pids: body.pids,
+      killOrphansOnly: body.killOrphansOnly,
+      activeRuns: dispatcher.getActiveRemoteRuns(host.id),
+    });
+    const cached = metricsCache.get(host.id);
+    let metrics: HostMetrics | undefined;
+    if (cached) {
+      metrics = { ...cached, agentProcesses: result.remaining };
+      metricsCache.set(host.id, metrics);
+      broadcast({ type: 'host_metrics', metrics });
+    }
+    return { result, metrics };
   });
 
   app.post('/api/hosts/:id/ops', { preHandler: requireAuth }, async (req, reply) => {
@@ -381,7 +419,7 @@ export async function createTailDeckServer(options: {
     if (!body.machine || !body.project) return reply.code(400).send({ error: '缺少 machine 或 project 参数' });
 
     await ops.deleteRemoteWorkspace(host, body.machine, body.project);
-    const updated = await ops.probeMetrics(host);
+    const updated = await ops.probeMetrics(host, dispatcher.getActiveRemoteRuns(host.id));
     metricsCache.set(host.id, updated);
     broadcast({ type: 'host_metrics', metrics: updated });
     return { ok: true, metrics: updated };
@@ -1149,6 +1187,18 @@ export async function createTailDeckServer(options: {
   app.post('/api/pipelines/:id/abort', { preHandler: requireAuth }, async (req) => {
     const { id } = req.params as { id: string };
     return { aborted: pipelineRunner.abort(id) };
+  });
+
+  app.post('/api/pipelines/:id/retry', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    try {
+      const pipeline = pipelineRunner.retry(id);
+      return { pipeline };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const statusCode = /不存在/.test(message) ? 404 : 400;
+      return reply.code(statusCode).send({ error: message });
+    }
   });
 
   // --- v0.2 Port Forward Manager ---

@@ -2,18 +2,257 @@ import React, { useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  Cpu,
   FolderPlus,
   HardDrive,
   Plus,
   RefreshCw,
   Server,
   ShieldAlert,
+  ShieldCheck,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
-import type { HostConfig, HostMetrics, PlatformInfo, TailDeckConfig } from '@taildeck/shared';
+import type {
+  HostConfig,
+  HostMetrics,
+  PlatformInfo,
+  ReasoningEffort,
+  RemoteAgentProcess,
+  RemoteProcessKillResult,
+  TailDeckConfig,
+} from '@taildeck/shared';
 import { api } from '../api';
+
+const EFFORT_OPTIONS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function describeKillResult(hostLabel: string, result: RemoteProcessKillResult): string {
+  const parts = [`[${hostLabel}] 已结束 ${result.killed.length} 个进程`];
+  if (result.skipped.length > 0) {
+    parts.push(`跳过 ${result.skipped.length} 个（${result.skipped.map((s) => `PID ${s.pid}: ${s.reason}`).join('；')}）`);
+  }
+  return parts.join('，');
+}
+
+interface AgentProcessGuardProps {
+  hostId: string;
+  processes: RemoteAgentProcess[] | undefined;
+  killingKey: string | null;
+  onKill: (proc: RemoteAgentProcess) => void;
+  onKillOrphans: (count: number) => void;
+}
+
+const AgentProcessGuard: React.FC<AgentProcessGuardProps> = ({ hostId, processes, killingKey, onKill, onKillOrphans }) => {
+  const list = [...(processes ?? [])].sort((a, b) => Number(b.orphan) - Number(a.orphan));
+  const orphanCount = list.filter((p) => p.orphan).length;
+
+  return (
+    <div
+      className={`mt-2 rounded border bg-[#0b101b] p-2 ${orphanCount > 0 ? 'border-rose-500/50' : 'border-slate-800/90'}`}
+    >
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1 font-medium text-slate-300">
+          <Cpu className={`h-3.5 w-3.5 ${orphanCount > 0 ? 'text-rose-400' : 'text-sky-400'}`} />
+          远端 Agent 进程守卫（防白烧额度）
+        </span>
+        {orphanCount > 0 ? (
+          <button
+            type="button"
+            disabled={killingKey !== null}
+            onClick={() => onKillOrphans(orphanCount)}
+            className="inline-flex items-center gap-1 rounded bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+          >
+            <ShieldAlert className="h-3 w-3" />
+            {killingKey === `${hostId}:orphans` ? '清理中...' : `一键清理孤儿 (${orphanCount})`}
+          </button>
+        ) : (
+          list.length > 0 && <span className="text-[10px] text-emerald-300">未发现孤儿进程</span>
+        )}
+      </div>
+
+      {processes === undefined ? (
+        <div className="text-slate-500">尚无进程数据，请重新巡检</div>
+      ) : list.length === 0 ? (
+        <div className="inline-flex items-center gap-1 text-emerald-300/90">
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+          无残留 claude / codex 进程（额度安全）
+        </div>
+      ) : (
+        <div className="max-h-64 space-y-1 overflow-y-auto">
+          {list.map((proc) => (
+            <div
+              key={proc.pid}
+              className={`rounded border px-2 py-1.5 ${
+                proc.orphan ? 'border-rose-500/40 bg-rose-500/10' : 'border-transparent bg-slate-900/80'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[10px]">
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono ${
+                      proc.engine === 'claude' ? 'bg-amber-500/15 text-amber-200' : 'bg-sky-500/15 text-sky-300'
+                    }`}
+                  >
+                    {proc.engine}
+                  </span>
+                  {proc.orphan ? (
+                    <span className="inline-flex items-center gap-1 rounded border border-rose-500/60 bg-rose-500/25 px-1.5 py-0.5 font-semibold text-rose-200">
+                      <AlertTriangle className="h-3 w-3" />
+                      疑似孤儿
+                    </span>
+                  ) : proc.managedByTailDeck ? (
+                    <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
+                      TailDeck 托管
+                    </span>
+                  ) : (
+                    <span className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-slate-300">
+                      外部会话
+                    </span>
+                  )}
+                  <span className="font-mono text-slate-300">PID {proc.pid}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={killingKey !== null}
+                  onClick={() => onKill(proc)}
+                  aria-label={`结束进程 ${proc.pid}`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/40 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+                >
+                  <Square className="h-2.5 w-2.5" />
+                  {killingKey === `${hostId}:${proc.pid}` ? '结束中...' : '结束'}
+                </button>
+              </div>
+              <div className="mt-1 flex flex-wrap gap-x-3 font-mono text-[10px] text-slate-400">
+                <span>已运行 {proc.elapsed}</span>
+                <span>CPU {proc.cpuPct.toFixed(1)}%</span>
+                <span>内存 {proc.memPct.toFixed(1)}%</span>
+              </div>
+              <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400" title={proc.command}>
+                {proc.command}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+interface HostModelEditorProps {
+  host: HostConfig;
+  onSave: (host: HostConfig) => Promise<void>;
+  onCancel: () => void;
+}
+
+const HostModelEditor: React.FC<HostModelEditorProps> = ({ host, onSave, onCancel }) => {
+  const [claudeModel, setClaudeModel] = useState(host.claudeModel ?? '');
+  const [claudeEffort, setClaudeEffort] = useState<ReasoningEffort | ''>(host.claudeEffort ?? '');
+  const [codexModel, setCodexModel] = useState(host.codexModel ?? '');
+  const [codexEffort, setCodexEffort] = useState<ReasoningEffort | ''>(host.codexEffort ?? '');
+  const [saving, setSaving] = useState(false);
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      await onSave({
+        ...host,
+        claudeModel: claudeModel.trim() || undefined,
+        claudeEffort: claudeEffort || undefined,
+        codexModel: codexModel.trim() || undefined,
+        codexEffort: codexEffort || undefined,
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const rows = [
+    {
+      name: 'Claude',
+      model: claudeModel,
+      setModel: setClaudeModel,
+      effort: claudeEffort,
+      setEffort: setClaudeEffort,
+      placeholder: '如 claude-opus-5-6，留空用 CLI 默认',
+    },
+    {
+      name: 'Codex',
+      model: codexModel,
+      setModel: setCodexModel,
+      effort: codexEffort,
+      setEffort: setCodexEffort,
+      placeholder: '如 gpt-6.3-astra，留空用 CLI 默认',
+    },
+  ];
+
+  return (
+    <div className="mt-2 space-y-2 border-t border-slate-800 pt-2.5">
+      <div className="grid gap-2.5 sm:grid-cols-2">
+        {rows.map((row) => (
+          <div key={row.name} className="grid grid-cols-[minmax(0,1fr)_auto] gap-1.5">
+            <label className="min-w-0">
+              <span className="mb-1 block text-[11px] text-slate-400">{row.name} 默认模型</span>
+              <input
+                value={row.model}
+                onChange={(e) => row.setModel(e.target.value)}
+                placeholder={row.placeholder}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100 focus:border-sky-500 focus:outline-none"
+              />
+            </label>
+            <label>
+              <span className="mb-1 block text-[11px] text-slate-400">思考强度</span>
+              <select
+                value={row.effort}
+                onChange={(e) => row.setEffort(e.target.value as ReasoningEffort | '')}
+                className="rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-200 focus:border-sky-500 focus:outline-none"
+              >
+                <option value="">默认</option>
+                {EFFORT_OPTIONS.map((level) => (
+                  <option key={level} value={level}>
+                    {level}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        ))}
+      </div>
+      <div className="flex justify-end gap-2">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={onCancel}
+          className="rounded border border-slate-700 px-3 py-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void handleSave()}
+          className="rounded bg-sky-600 px-3 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+        >
+          {saving ? '保存中...' : '保存模型配置'}
+        </button>
+      </div>
+    </div>
+  );
+};
+
+function formatModelSummary(model?: string, effort?: ReasoningEffort): string {
+  return `${model || '默认'}${effort ? ` · ${effort}` : ''}`;
+}
 
 interface OpsModalProps {
   open: boolean;
@@ -44,6 +283,8 @@ export const OpsModal: React.FC<OpsModalProps> = ({
   const [probing, setProbing] = useState(false);
   const [opsOutput, setOpsOutput] = useState<string>('');
   const [runningOpsId, setRunningOpsId] = useState<string | null>(null);
+  const [killingKey, setKillingKey] = useState<string | null>(null);
+  const [modelEditHostId, setModelEditHostId] = useState<string | null>(null);
 
   // Settings form state
   const [newRoot, setNewRoot] = useState('');
@@ -81,6 +322,55 @@ export const OpsModal: React.FC<OpsModalProps> = ({
       onToast(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setRunningOpsId(null);
+    }
+  };
+
+  const runKill = async (host: HostConfig, key: string, body: { pids?: number[]; killOrphansOnly?: boolean }) => {
+    setKillingKey(`${host.id}:${key}`);
+    try {
+      const { result } = await api.killHostProcesses(host.id, body);
+      const level = result.killed.length > 0 ? 'success' : result.skipped.length > 0 ? 'error' : 'info';
+      onToast(describeKillResult(host.label, result), level);
+    } catch (err) {
+      onToast(`结束进程失败：${errorText(err)}`, 'error');
+    }
+    // Refresh even after a failure: the list may be stale (e.g. the process already exited).
+    try {
+      await onRefreshMetrics();
+    } catch (err) {
+      onToast(`刷新巡检数据失败：${errorText(err)}`, 'error');
+    } finally {
+      setKillingKey(null);
+    }
+  };
+
+  const handleKillProcess = (host: HostConfig, proc: RemoteAgentProcess) => {
+    const warning = proc.orphan
+      ? '它不是由 TailDeck 当前任务启动的，也可能是你手动打开的终端会话。'
+      : '它可能正在执行任务，结束会中断该任务。';
+    if (!window.confirm(`确认结束 ${host.label} 上的 ${proc.engine} 进程（PID ${proc.pid}）？\n${warning}`)) return;
+    void runKill(host, String(proc.pid), { pids: [proc.pid] });
+  };
+
+  const handleKillOrphans = (host: HostConfig, count: number) => {
+    if (
+      !window.confirm(
+        `确认清理 ${host.label} 上的 ${count} 个疑似孤儿 claude / codex 进程？\n仅会结束无控制终端（headless/detached）且非 TailDeck 当前托管的进程，交互终端中的会话会被保留。`
+      )
+    ) {
+      return;
+    }
+    void runKill(host, 'orphans', { killOrphansOnly: true });
+  };
+
+  const handleSaveHostModels = async (next: HostConfig) => {
+    try {
+      const res = await api.upsertHost(next);
+      onConfigUpdated({ ...config, hosts: res.hosts });
+      setModelEditHostId(null);
+      onToast(`已保存 ${next.label} 的默认模型配置`, 'success');
+    } catch (err) {
+      onToast(`保存模型配置失败：${errorText(err)}`, 'error');
     }
   };
 
@@ -194,6 +484,14 @@ export const OpsModal: React.FC<OpsModalProps> = ({
                             <span className="rounded bg-slate-800/90 px-1.5 py-0.5">Claude: {m.claudeVersion || '未装'}</span>
                             <span className="rounded bg-slate-800/90 px-1.5 py-0.5">Codex: {m.codexVersion || '未装'}</span>
                           </div>
+
+                          <AgentProcessGuard
+                            hostId={host.id}
+                            processes={m.agentProcesses}
+                            killingKey={killingKey}
+                            onKill={(proc) => handleKillProcess(host, proc)}
+                            onKillOrphans={(count) => handleKillOrphans(host, count)}
+                          />
 
                           {/* Remote ~/dev-tmp breakdown */}
                           <div className="mt-2 rounded border border-slate-800/90 bg-[#0b101b] p-2">
@@ -475,24 +773,56 @@ export const OpsModal: React.FC<OpsModalProps> = ({
                 <div className="mb-2 font-semibold text-slate-100">动态管理远端 VPS 节点（任意 Tailscale Linux 服务器）</div>
                 <div className="mb-3 space-y-1.5">
                   {config.hosts.map((h) => (
-                    <div key={h.id} className="flex items-center justify-between rounded bg-slate-900 px-2.5 py-1.5">
-                      <div>
-                        <span className="font-medium text-slate-100">{h.label}</span>
-                        <span className="ml-2 font-mono text-slate-400">
-                          @{h.alias}-claude / {h.user}@{h.sshHost}
-                        </span>
+                    <div key={h.id} className="rounded bg-slate-900 px-2.5 py-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="font-medium text-slate-100">{h.label}</span>
+                          <span className="ml-2 break-all font-mono text-slate-400">
+                            @{h.alias}-claude / {h.user}@{h.sshHost}
+                          </span>
+                          <div className="mt-1 flex flex-wrap gap-1.5 font-mono text-[10px] text-slate-300">
+                            <span className="break-all rounded bg-slate-800 px-1.5 py-0.5">
+                              Claude: {formatModelSummary(h.claudeModel, h.claudeEffort)}
+                            </span>
+                            <span className="break-all rounded bg-slate-800 px-1.5 py-0.5">
+                              Codex: {formatModelSummary(h.codexModel, h.codexEffort)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <button
+                            type="button"
+                            aria-expanded={modelEditHostId === h.id}
+                            onClick={() => setModelEditHostId((cur) => (cur === h.id ? null : h.id))}
+                            className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-[11px] text-sky-300 hover:bg-slate-800"
+                          >
+                            模型配置
+                            {modelEditHostId === h.id ? (
+                              <ChevronUp className="h-3 w-3" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3" />
+                            )}
+                          </button>
+                          {config.hosts.length > 1 && (
+                            <button
+                              onClick={async () => {
+                                if (!window.confirm(`确认移除主机 ${h.label}？`)) return;
+                                const res = await api.deleteHost(h.id);
+                                onConfigUpdated({ ...config, hosts: res.hosts });
+                              }}
+                              className="p-1 text-rose-400 hover:text-rose-300"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      {config.hosts.length > 1 && (
-                        <button
-                          onClick={async () => {
-                            if (!window.confirm(`确认移除主机 ${h.label}？`)) return;
-                            const res = await api.deleteHost(h.id);
-                            onConfigUpdated({ ...config, hosts: res.hosts });
-                          }}
-                          className="text-rose-400 hover:text-rose-300"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                      {modelEditHostId === h.id && (
+                        <HostModelEditor
+                          host={h}
+                          onSave={handleSaveHostModels}
+                          onCancel={() => setModelEditHostId(null)}
+                        />
                       )}
                     </div>
                   ))}

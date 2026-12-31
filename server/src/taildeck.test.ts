@@ -10,6 +10,10 @@ import {
   parseAgentMention,
   sanitizeSlug,
   type HostConfig,
+  type HostMetrics,
+  type PipelineRunRecord,
+  type RemoteAgentProcess,
+  type WsServerEvent,
 } from '@taildeck/shared';
 import { AGENT_HARNESS_CATALOG, AgentHarnessManager, extractSemver, isNewerSemver } from './agents/catalog.js';
 import {
@@ -19,10 +23,13 @@ import {
   buildRemoteWalBootstrap,
   formatPermissionDenialsSummary,
   quoteRemotePath,
+  wrapRemoteCommandWithPidFile,
 } from './agents/dispatcher.js';
+import { PipelineRunner } from './agents/pipeline.js';
 import { assessToolRisk } from './agents/riskPolicy.js';
 import { TailDeckStore } from './db/store.js';
 import { GitEngine, parseUnifiedDiff } from './git/gitEngine.js';
+import { HostOpsManager, parseRemoteAgentProcesses } from './hosts/ops.js';
 import { extractListeningPorts } from './hosts/portForward.js';
 import { ConfigManager } from './platform/config.js';
 import { execBin, shQuote, streamFileToProcess } from './platform/env.js';
@@ -1569,6 +1576,860 @@ describe('v0.3 dispatcher remote image transfer', () => {
       assert.ok(starts[0].cmd.includes('mkdir -p'));
       assert.ok(!starts[0].args.includes('ControlMaster=no'));
     } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+// --- v0.3 process guardian, parallel pipeline & retry ---
+
+async function waitUntil(check: () => boolean, timeoutMs = 4000, label = 'condition'): Promise<void> {
+  const start = Date.now();
+  while (!check()) {
+    if (Date.now() - start > timeoutMs) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function createOpsMockSsh(dir: string): string {
+  const file = path.join(dir, 'ops-mock-ssh.cjs');
+  const script = `#!/usr/bin/env node
+const fs = require('node:fs');
+const rawArgs = process.argv.slice(2);
+const rest = [];
+for (let i = 0; i < rawArgs.length; i++) {
+  const a = rawArgs[i];
+  if (a === '-o' || a === '-O') { i++; continue; }
+  if (a.startsWith('-')) continue;
+  rest.push(a);
+}
+const cmd = rest[rest.length - 1] || '';
+const logPath = process.env.OPS_MOCK_LOG;
+if (logPath) fs.appendFileSync(logPath, JSON.stringify({ cmd }) + '\\n');
+const statePath = process.env.OPS_MOCK_STATE;
+const fixture = fs.readFileSync(process.env.OPS_MOCK_FIXTURE, 'utf8');
+const readKilled = () => {
+  if (!fs.existsSync(statePath)) return [];
+  return fs.readFileSync(statePath, 'utf8').split(/\\s+/).filter(Boolean).map(Number);
+};
+const killed = readKilled();
+if (cmd.includes('ps -Aww')) {
+  const lines = fixture.split('\\n').filter((line) => {
+    const m = line.trim().match(/^(\\d+)\\s+/);
+    return !m || !killed.includes(Number(m[1]));
+  });
+  process.stdout.write(lines.join('\\n') + '\\n');
+  process.exit(0);
+}
+const termPids = [...new Set([...cmd.matchAll(/kill -TERM (\\d+)/g)].map((m) => Number(m[1])))];
+for (const pid of termPids) process.stdout.write('TERM ' + pid + '\\n');
+fs.writeFileSync(statePath, [...new Set([...killed, ...termPids])].join('\\n'));
+process.exit(0);
+`;
+  fs.writeFileSync(file, script.replace(/^#!.*/, `#!${process.execPath}`), { mode: 0o755 });
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+describe('v0.3 process guardian & remote abort', () => {
+  it('wrapRemoteCommandWithPidFile preserves stdout/exitCode and removes the pid file', async () => {
+    const tmp = makeShortTmp('td-pidfile-');
+    try {
+      const pidFile = path.join(tmp, 'taildeck-agent-test.pid');
+      const wrapped = wrapRemoteCommandWithPidFile(
+        `printf 'OUT:%s\\n' "$(cat ${shQuote(pidFile)})"; printf 'err-line\\n' >&2; exit 7`,
+        pidFile
+      );
+      const res = await execBin('/bin/sh', ['-c', wrapped], { timeoutMs: 5000 });
+      assert.equal(res.code, 7);
+      assert.match(res.stdout, /^OUT:\d+\n$/);
+      assert.match(res.stderr, /err-line/);
+      assert.equal(fs.existsSync(pidFile), false, 'pid file should be removed after exit');
+
+      const okWrapped = wrapRemoteCommandWithPidFile(`printf 'ok-stdout\\n'`, pidFile);
+      const okRes = await execBin('/bin/sh', ['-c', okWrapped], { timeoutMs: 5000 });
+      assert.equal(okRes.code, 0);
+      assert.equal(okRes.stdout, 'ok-stdout\n');
+      assert.equal(fs.existsSync(pidFile), false);
+
+      // Existing Claude/Codex command builders remain compatible with PID wrapping.
+      const claudeCmd = wrapRemoteCommandWithPidFile(
+        buildClaudeRemoteCommand({
+          remoteDir: '~/dev-tmp/mac/proj',
+          prompt: 'hi',
+          resumeId: 'sid-1',
+          policy: 'acceptEdits',
+          threadId: 'th_wrap',
+        }),
+        pidFile
+      );
+      assert.match(claudeCmd, /td_file=/);
+      assert.match(claudeCmd, /__TAILDECK_WAL__/);
+      assert.match(claudeCmd, /--permission-mode acceptEdits/);
+      const codexCmd = wrapRemoteCommandWithPidFile(
+        buildCodexRemoteCommand({
+          remoteDir: '~/dev-tmp/mac/proj',
+          prompt: 'go',
+          resumeId: null,
+          policy: 'bypass',
+          threadId: 'th_wrap',
+        }),
+        pidFile
+      );
+      assert.match(codexCmd, /td_file=/);
+      assert.match(codexCmd, /--dangerously-bypass-approvals-and-sandbox/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('dispatcher.abort() and abortAll() clean up remote process trees through SSH', async () => {
+    const tmp = makeShortTmp('td-abort-');
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const mock = createMockSsh(tmp);
+    const logPath = path.join(tmp, 'ssh.log');
+    const remotePidA = `/tmp/taildeck-agent-${'a'.repeat(16)}.pid`;
+    const remotePidB = `/tmp/taildeck-agent-${'b'.repeat(16)}.pid`;
+    try {
+      const dispatcher = new AgentDispatcher(
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        () => undefined
+      );
+      const active = (dispatcher as unknown as { active: Map<string, Record<string, unknown>> }).active;
+      const host: HostConfig = {
+        id: 'mock-host',
+        label: 'Mock Host',
+        alias: 'mock',
+        sshHost: 'mock-host',
+        user: 'tester',
+        role: 'dev',
+        remoteDevRoot: '~/dev-tmp',
+        defaultEngine: 'claude',
+        rexEnabled: true,
+        opsCommands: [],
+      };
+      const base = {
+        child: null,
+        hostId: host.id,
+        engine: 'claude',
+        aborted: false,
+        abortController: new AbortController(),
+        startedAt: Date.now(),
+        agentStarted: false,
+        bytesRead: 0,
+        detectedPorts: new Set<number>(),
+        remoteHost: host,
+      };
+      active.set('th_a', { ...base, threadId: 'th_a', remotePidFile: remotePidA });
+      active.set('th_b', { ...base, threadId: 'th_b', remotePidFile: remotePidB });
+
+      await withEnv({ HOME: home, TAILDECK_SSH_BIN: mock, MOCK_SSH_LOG: logPath }, async () => {
+        assert.equal(dispatcher.abort('th_a'), true);
+        // Repeated abort is idempotent and must not spawn a second cleanup.
+        assert.equal(dispatcher.abort('th_a'), true);
+        await dispatcher.abortAll();
+      });
+
+      const starts = readMockSshLog(logPath).filter((r) => r.phase === 'start');
+      assert.equal(starts.length, 2, `expected one cleanup per active remote run, got ${starts.length}`);
+      const cmds = starts.map((s) => s.cmd).join('\n');
+      assert.ok(cmds.includes(remotePidA), 'cleanup for first remote pid file was not issued');
+      assert.ok(cmds.includes(remotePidB), 'cleanup for second remote pid file was not issued');
+      assert.ok(cmds.includes('signal_children'));
+      assert.equal(dispatcher.abort('th_missing'), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('parseRemoteAgentProcesses distinguishes managed, interactive tty and detached orphans', () => {
+    const stdout = [
+      '100 90 pts/0 00:05:12 3.4 2.1 claude -p --output-format stream-json',
+      '200 90 ? 01:02:03 1.2 0.9 node /usr/lib/node_modules/@openai/codex/bin/codex.js exec --json "hi"',
+      '300 90 - 00:10 0.5 0.1 claude',
+      '400 90 ?? 00:11 0.5 0.1 codex exec "x"',
+      '500 90 tty1 00:12 0.4 0.2 claude',
+      '600 90 ? 00:13 0.6 0.3 /usr/bin/node /opt/claude-1002/app/serve.cjs',
+      '601 90 pts/1 00:00 0.0 0.0 grep claude',
+      '602 90 pts/1 00:00 0.0 0.0 ps -eo pid,ppid,tty,args',
+      '700 1 ? 00:20 0.0 0.0 sh -c td_file=/tmp/taildeck-agent-abc.pid',
+      '710 700 ? 00:20 0.1 0.1 bash -lc claude -p',
+      '720 710 ? 00:20 4.0 1.5 claude -p --resume x',
+      '800 90 01:30 0.7 0.4 codex exec "legacy"',
+    ].join('\n');
+    const parsed = parseRemoteAgentProcesses(stdout, new Map([[700, 'th_managed']]));
+    const byPid = new Map(parsed.map((p) => [p.pid, p]));
+
+    assert.equal(byPid.has(600), false, 'claude-1002 serve.cjs must not be treated as claude');
+    assert.equal(byPid.has(601), false, 'grep must not be treated as an agent');
+    assert.equal(byPid.has(602), false, 'ps must not be treated as an agent');
+    assert.equal(byPid.has(700), false, 'shell wrapper is not an agent');
+
+    const interactive = byPid.get(100)!;
+    assert.equal(interactive.engine, 'claude');
+    assert.equal(interactive.managedByTailDeck, false);
+    assert.equal(interactive.orphan, false, 'pts/0 interactive session must not be flagged orphan');
+
+    const detachedCodex = byPid.get(200)!;
+    assert.equal(detachedCodex.engine, 'codex');
+    assert.equal(detachedCodex.orphan, true);
+
+    assert.equal(byPid.get(300)!.orphan, true, "'-' tty is detached");
+    assert.equal(byPid.get(400)!.orphan, true, "'??' tty is detached");
+    assert.equal(byPid.get(500)!.orphan, false, 'tty1 is an interactive terminal');
+
+    const managed = byPid.get(720)!;
+    assert.equal(managed.managedByTailDeck, true);
+    assert.equal(managed.threadId, 'th_managed');
+    assert.equal(managed.orphan, false);
+
+    const legacy = byPid.get(800)!;
+    assert.equal(legacy.engine, 'codex');
+    assert.equal(legacy.orphan, true, 'legacy rows without tty default to detached');
+  });
+
+  it('HostOpsManager.killAgentProcesses rejects invalid/non-agent PIDs and only kills validated orphans', async () => {
+    const tmp = makeShortTmp('td-ops-kill-');
+    const home = path.join(tmp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const mock = createOpsMockSsh(tmp);
+    const fixturePath = path.join(tmp, 'ps.txt');
+    const statePath = path.join(tmp, 'killed.txt');
+    const logPath = path.join(tmp, 'ops.log');
+    const managedPidFile = '/tmp/taildeck-agent-managed.pid';
+    const fixture = [
+      `TD_PID ${managedPidFile} 4004`,
+      '4003 1 ? 00:10 0.0 0.0 sh -c td_file=/tmp/taildeck-agent-managed.pid',
+      '4004 4003 ? 00:10 2.0 1.0 claude -p --resume managed',
+      '4001 1 ? 00:20 3.0 1.5 claude -p --resume orphan',
+      '4002 1 ? 00:20 1.0 0.8 codex exec "orphan2"',
+      '4005 1 pts/0 00:05 0.5 0.2 claude -p interactive',
+      '4010 1 ? 00:00 0.0 0.0 bash -lc echo hi',
+    ].join('\n');
+    fs.writeFileSync(fixturePath, fixture);
+    const host: HostConfig = {
+      id: 'mock-host',
+      label: 'Mock Host',
+      alias: 'mock',
+      sshHost: 'mock-host',
+      user: 'tester',
+      role: 'dev',
+      remoteDevRoot: '~/dev-tmp',
+      defaultEngine: 'claude',
+      rexEnabled: true,
+      opsCommands: [],
+    };
+    const activeRuns = [{ threadId: 'th_managed', remotePidFile: managedPidFile }];
+    try {
+      const ops = new HostOpsManager();
+      await withEnv(
+        {
+          HOME: home,
+          TAILDECK_SSH_BIN: mock,
+          OPS_MOCK_FIXTURE: fixturePath,
+          OPS_MOCK_STATE: statePath,
+          OPS_MOCK_LOG: logPath,
+        },
+        async () => {
+          const orphanResult = await ops.killAgentProcesses(host, { killOrphansOnly: true, activeRuns });
+          assert.deepEqual([...orphanResult.killed].sort((a, b) => a - b), [4001, 4002]);
+          const remainingIds = orphanResult.remaining.map((p) => p.pid).sort((a, b) => a - b);
+          assert.deepEqual(remainingIds, [4004, 4005]);
+          assert.equal(orphanResult.skipped.length, 0);
+
+          // Reset remote state and verify strict validation for explicit manual kills.
+          fs.rmSync(statePath, { force: true });
+          const explicit = await ops.killAgentProcesses(host, {
+            pids: [0, -3, 4010, 4005, 4004],
+            activeRuns,
+          });
+          assert.deepEqual([...explicit.killed].sort((a, b) => a - b), [4004, 4005]);
+          assert.equal(explicit.skipped.find((s) => s.pid === 0)?.reason, 'PID 非法或受保护');
+          assert.equal(explicit.skipped.find((s) => s.pid === -3)?.reason, 'PID 非法或受保护');
+          assert.equal(explicit.skipped.find((s) => s.pid === 4010)?.reason, '当前不是 Claude/Codex 进程');
+          const remainingExplicit = explicit.remaining.map((p) => p.pid).sort((a, b) => a - b);
+          assert.deepEqual(remainingExplicit, [4001, 4002]);
+        }
+      );
+      const termCommands = fs
+        .readFileSync(logPath, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as { cmd: string }).cmd)
+        .filter((cmd) => cmd.includes('kill -TERM'));
+      assert.ok(termCommands.length >= 1);
+      for (const cmd of termCommands) {
+        assert.ok(!cmd.includes('identity 4010'), 'non-agent PID must never reach termination script');
+        assert.ok(!cmd.includes('identity 0 '), 'invalid PID must never reach termination script');
+        assert.ok(!cmd.includes('identity -3 '), 'negative PID must never reach termination script');
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+type PipelineSendInput = Parameters<AgentDispatcher['sendPrompt']>[0];
+
+function makePipelineHarness(opts: {
+  onSend: (
+    input: PipelineSendInput,
+    complete: (threadId: string) => void,
+    store: TailDeckStore
+  ) => Promise<void> | void;
+}) {
+  const store = new TailDeckStore(':memory:');
+  const configManager = {
+    get: () => ({
+      hosts: [{ id: 'dev-vps' }],
+      workstationId: 'ws',
+      defaultWithGit: false,
+    }),
+  } as unknown as ConfigManager;
+  const completed = new Set<string>();
+  const waiters = new Map<string, () => void>();
+  const sendInputs: PipelineSendInput[] = [];
+  const abortedThreads: string[] = [];
+  const events: WsServerEvent[] = [];
+  const complete = (threadId: string) => {
+    completed.add(threadId);
+    const resolve = waiters.get(threadId);
+    waiters.delete(threadId);
+    resolve?.();
+  };
+  const dispatcher = {
+    async sendPrompt(input: PipelineSendInput) {
+      sendInputs.push(input);
+      await opts.onSend(input, complete, store);
+      return { thread: store.getThread(input.threadId)! };
+    },
+    waitForCompletion(threadId: string) {
+      if (completed.has(threadId)) return Promise.resolve();
+      return new Promise<void>((resolve) => waiters.set(threadId, resolve));
+    },
+    abort(threadId: string) {
+      abortedThreads.push(threadId);
+      const resolve = waiters.get(threadId);
+      waiters.delete(threadId);
+      resolve?.();
+      return true;
+    },
+  } as unknown as AgentDispatcher;
+  const runner = new PipelineRunner(configManager, store, dispatcher, (event) => events.push(event));
+  return { store, runner, sendInputs, abortedThreads, events, waiters };
+}
+
+describe('v0.3 parallel pipeline & retry', () => {
+  it('runs parallelGroup steps concurrently and renders goal/prev/all/step templates with durationMs', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-pipe-'));
+    try {
+      let releaseParallel!: () => void;
+      const parallelGate = new Promise<void>((resolve) => {
+        releaseParallel = resolve;
+      });
+      let parallelStarted = 0;
+      let bothStartedResolve!: () => void;
+      const bothStarted = new Promise<void>((resolve) => {
+        bothStartedResolve = resolve;
+      });
+      const harness = makePipelineHarness({
+        onSend: async (input, complete, store) => {
+          const prompt = input.prompt;
+          if (prompt.includes('PAR_A') || prompt.includes('PAR_B')) {
+            parallelStarted++;
+            if (parallelStarted === 2) bothStartedResolve();
+            await parallelGate;
+            const output = prompt.includes('PAR_A') ? 'OUT_A' : 'OUT_B';
+            store.addMessage({ threadId: input.threadId, role: 'assistant', kind: 'text', content: output });
+            complete(input.threadId);
+            return;
+          }
+          store.addMessage({ threadId: input.threadId, role: 'assistant', kind: 'text', content: 'OUT_C' });
+          complete(input.threadId);
+        },
+      });
+      const record = harness.runner.start({
+        projectId: 'proj-1',
+        projectPath: tmp,
+        name: 'parallel-pipe',
+        userGoal: 'GOAL-XYZ',
+        steps: [
+          {
+            id: 'a',
+            label: 'A',
+            hostId: 'dev-vps',
+            engine: 'claude',
+            parallelGroup: 'g',
+            promptTemplate: 'PAR_A {{goal}}',
+          },
+          {
+            id: 'b',
+            label: 'B',
+            hostId: 'dev-vps',
+            engine: 'codex',
+            parallelGroup: 'g',
+            promptTemplate: 'PAR_B {{goal}}',
+          },
+          {
+            id: 'c',
+            label: 'C',
+            hostId: 'dev-vps',
+            engine: 'claude',
+            promptTemplate:
+              'C goal={{goal}} prev={{prev_output}} all={{all_outputs}} a={{step_a_output}} b={{step_b_output}}',
+          },
+        ],
+      });
+
+      let startTimeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          bothStarted,
+          new Promise<never>((_, reject) => {
+            startTimeout = setTimeout(() => reject(new Error('parallel steps did not start concurrently')), 3000);
+          }),
+        ]);
+      } finally {
+        if (startTimeout) clearTimeout(startTimeout);
+      }
+      assert.equal(parallelStarted, 2);
+      assert.equal(harness.sendInputs.length, 2, 'serial step must wait for the parallel barrier');
+      const firstBatchPrompts = harness.sendInputs.map((i) => i.prompt).sort();
+      assert.deepEqual(firstBatchPrompts, ['PAR_A GOAL-XYZ', 'PAR_B GOAL-XYZ']);
+
+      releaseParallel();
+      await waitUntil(
+        () => harness.store.listPipelines()[0]?.status === 'done',
+        4000,
+        'parallel pipeline complete'
+      );
+      const done = harness.store.listPipelines()[0];
+      assert.equal(done.status, 'done');
+      assert.equal(record.status, 'done');
+      assert.equal(done.steps.length, 3);
+      for (const step of done.steps) {
+        assert.equal(step.status, 'done');
+        assert.equal(typeof step.durationMs, 'number');
+        assert.ok((step.durationMs ?? -1) >= 0);
+        assert.ok(step.startedAt && step.finishedAt);
+      }
+      const cPrompt = harness.sendInputs.find((i) => i.prompt.startsWith('C '))!.prompt;
+      assert.ok(cPrompt.includes('goal=GOAL-XYZ'));
+      assert.ok(cPrompt.includes('prev=### [A]\nOUT_A\n\n### [B]\nOUT_B'), cPrompt);
+      assert.ok(cPrompt.includes('all=### [A]\nOUT_A\n\n### [B]\nOUT_B'), cPrompt);
+      assert.ok(cPrompt.includes('a=OUT_A'), cPrompt);
+      assert.ok(cPrompt.includes('b=OUT_B'), cPrompt);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('abort() aborts every active thread in a parallel group', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-pipe-abort-'));
+    try {
+      const harness = makePipelineHarness({
+        onSend: (input, _complete, store) => {
+          store.addMessage({ threadId: input.threadId, role: 'assistant', kind: 'text', content: 'running' });
+          // Never complete: the step stays active until abort() resolves its waiter.
+        },
+      });
+      const record = harness.runner.start({
+        projectId: 'proj-1',
+        projectPath: tmp,
+        name: 'abort-pipe',
+        userGoal: 'GOAL',
+        steps: [
+          { id: 'a', label: 'A', hostId: 'dev-vps', engine: 'claude', parallelGroup: 'g', promptTemplate: 'A {{goal}}' },
+          { id: 'b', label: 'B', hostId: 'dev-vps', engine: 'codex', parallelGroup: 'g', promptTemplate: 'B {{goal}}' },
+          { id: 'c', label: 'C', hostId: 'dev-vps', engine: 'claude', promptTemplate: 'C {{goal}}' },
+        ],
+      });
+      await waitUntil(() => harness.waiters.size === 2, 4000, 'both parallel steps waiting');
+      const activeThreadIds = record.steps.filter((s) => s.threadId).map((s) => s.threadId!).sort();
+      assert.equal(activeThreadIds.length, 2);
+
+      assert.equal(harness.runner.abort(record.id), true);
+      await waitUntil(
+        () => harness.store.listPipelines()[0]?.status === 'aborted',
+        4000,
+        'pipeline aborted'
+      );
+      assert.deepEqual([...harness.abortedThreads].sort(), activeThreadIds);
+      assert.equal(record.status, 'aborted');
+      assert.ok(record.steps.every((s) => s.status === 'skipped'));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('retry() keeps done step output and reruns only failed and subsequent steps', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-pipe-retry-'));
+    try {
+      const attempts = new Map<string, number>();
+      let failSecond = true;
+      const harness = makePipelineHarness({
+        onSend: (input, complete, store) => {
+          const prompt = input.prompt;
+          const key = prompt.includes('STEP_ONE') ? 'one' : prompt.includes('STEP_TWO') ? 'two' : 'three';
+          const attempt = (attempts.get(key) ?? 0) + 1;
+          attempts.set(key, attempt);
+          if (key === 'two' && failSecond) {
+            store.addMessage({
+              threadId: input.threadId,
+              role: 'system',
+              kind: 'error',
+              content: 'boom-step-two',
+            });
+          } else {
+            store.addMessage({
+              threadId: input.threadId,
+              role: 'assistant',
+              kind: 'text',
+              content: `OUT_${key.toUpperCase()}_${attempt}`,
+            });
+          }
+          complete(input.threadId);
+        },
+      });
+      const record = harness.runner.start({
+        projectId: 'proj-1',
+        projectPath: tmp,
+        name: 'retry-pipe',
+        userGoal: 'GOAL',
+        steps: [
+          { id: 'one', label: 'One', hostId: 'dev-vps', engine: 'claude', promptTemplate: 'STEP_ONE {{goal}}' },
+          { id: 'two', label: 'Two', hostId: 'dev-vps', engine: 'claude', promptTemplate: 'STEP_TWO {{prev_output}}' },
+          { id: 'three', label: 'Three', hostId: 'dev-vps', engine: 'claude', promptTemplate: 'STEP_THREE {{prev_output}}' },
+        ],
+      });
+      await waitUntil(
+        () => harness.store.listPipelines()[0]?.status === 'failed',
+        4000,
+        'initial pipeline failed'
+      );
+      assert.equal(record.steps[0].status, 'done');
+      assert.equal(record.steps[0].outputSummary, 'OUT_ONE_1');
+      assert.equal(record.steps[1].status, 'failed');
+      assert.equal(record.steps[2].status, 'pending');
+      const step1ThreadId = record.steps[0].threadId;
+      assert.ok(step1ThreadId);
+
+      failSecond = false;
+      const retried = harness.runner.retry(record.id);
+      assert.equal(retried.id, record.id);
+      assert.equal(retried.status, 'running');
+      assert.equal(retried.steps[0].status, 'done');
+      assert.equal(retried.steps[1].status, 'pending');
+      assert.equal(retried.steps[2].status, 'pending');
+
+      await waitUntil(
+        () => harness.store.listPipelines()[0]?.status === 'done',
+        4000,
+        'retried pipeline done'
+      );
+      assert.equal(attempts.get('one'), 1, 'done step must not rerun on retry');
+      assert.equal(attempts.get('two'), 2);
+      assert.equal(attempts.get('three'), 1);
+      const final = harness.store.listPipelines()[0];
+      assert.equal(final.status, 'done');
+      assert.ok(final.steps.every((s) => s.status === 'done'));
+      assert.equal(final.steps[0].threadId, step1ThreadId);
+      assert.equal(final.steps[0].outputSummary, 'OUT_ONE_1');
+      assert.equal(final.steps[1].outputSummary, 'OUT_TWO_2');
+      assert.equal(final.steps[2].outputSummary, 'OUT_THREE_1');
+      const retryTwoPrompt = harness.sendInputs.filter((i) => i.prompt.startsWith('STEP_TWO')).at(-1)!.prompt;
+      assert.ok(retryTwoPrompt.includes('OUT_ONE_1'), `retried prompt should reuse done output: ${retryTwoPrompt}`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v0.3 host/process/pipeline HTTP APIs', () => {
+  it('POST /api/hosts preserves opsCommands and ops settings when updating model config', async () => {
+    const tmp = makeShortTmp('td-api-hosts-');
+    const configPath = path.join(tmp, 'config.json');
+    const dbPath = path.join(tmp, 'taildeck.sqlite');
+    const ctx = await createTailDeckServer({ configPath, dbPath, webDistDir: path.join(tmp, 'empty-web') });
+    try {
+      const token = ctx.configManager.get().accessToken;
+      const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+      const createRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/hosts',
+        headers: auth,
+        payload: JSON.stringify({
+          id: 'custom-ops',
+          label: 'Custom Ops',
+          alias: 'ops',
+          sshHost: 'ops-host',
+          user: 'ops',
+          role: 'dev',
+          remoteDevRoot: '~/custom-dev',
+          remoteStateRoot: '~/custom-state',
+          rexEnabled: false,
+          notes: 'keep notes',
+          opsCommands: [{ id: 'health', label: 'Health', command: 'uptime' }],
+        }),
+      });
+      assert.equal(createRes.statusCode, 200);
+      const created = (createRes.json() as { host: HostConfig }).host;
+      assert.equal(created.opsCommands.length, 1);
+      assert.equal(created.rexEnabled, false);
+
+      const updateRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/hosts',
+        headers: auth,
+        payload: JSON.stringify({
+          id: 'custom-ops',
+          label: 'Custom Ops',
+          sshHost: 'ops-host',
+          claudeModel: 'claude-opus-5-6',
+          claudeEffort: 'high',
+          codexModel: 'gpt-6.3-astra',
+          codexEffort: 'medium',
+        }),
+      });
+      assert.equal(updateRes.statusCode, 200);
+      const updated = (updateRes.json() as { host: HostConfig }).host;
+      assert.deepEqual(updated.opsCommands, [{ id: 'health', label: 'Health', command: 'uptime' }]);
+      assert.equal(updated.notes, 'keep notes');
+      assert.equal(updated.remoteDevRoot, '~/custom-dev');
+      assert.equal(updated.remoteStateRoot, '~/custom-state');
+      assert.equal(updated.rexEnabled, false);
+      assert.equal(updated.claudeModel, 'claude-opus-5-6');
+      assert.equal(updated.claudeEffort, 'high');
+      assert.equal(updated.codexModel, 'gpt-6.3-astra');
+      assert.equal(updated.codexEffort, 'medium');
+
+      const reloaded = new ConfigManager(configPath).get().hosts.find((h) => h.id === 'custom-ops');
+      assert.ok(reloaded);
+      assert.deepEqual(reloaded!.opsCommands, [{ id: 'health', label: 'Health', command: 'uptime' }]);
+      assert.equal(reloaded!.remoteStateRoot, '~/custom-state');
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('wires process list/kill and pipeline retry routes with correct contracts and error codes', async () => {
+    const tmp = makeShortTmp('td-api-proc-');
+    const configPath = path.join(tmp, 'config.json');
+    const dbPath = path.join(tmp, 'taildeck.sqlite');
+    const ctx = await createTailDeckServer({ configPath, dbPath, webDistDir: path.join(tmp, 'empty-web') });
+    try {
+      const token = ctx.configManager.get().accessToken;
+      const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+      const hostId = ctx.configManager.get().hosts[0].id;
+
+      const missingProcesses = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/hosts/missing-host/processes',
+        headers: auth,
+      });
+      assert.equal(missingProcesses.statusCode, 404);
+      const missingKill = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/hosts/missing-host/processes/kill',
+        headers: auth,
+        payload: '{}',
+      });
+      assert.equal(missingKill.statusCode, 404);
+
+      const sampleProcesses: RemoteAgentProcess[] = [
+        {
+          pid: 1234,
+          ppid: 1,
+          engine: 'claude',
+          elapsed: '00:10',
+          cpuPct: 1.5,
+          memPct: 0.5,
+          command: 'claude -p',
+          managedByTailDeck: false,
+          orphan: true,
+        },
+      ];
+      let listRunsArg: unknown;
+      ctx.ops.listAgentProcesses = async (_host, activeRuns) => {
+        listRunsArg = activeRuns;
+        return sampleProcesses;
+      };
+      const listRes = await ctx.app.inject({
+        method: 'GET',
+        url: `/api/hosts/${hostId}/processes`,
+        headers: auth,
+      });
+      assert.equal(listRes.statusCode, 200);
+      const listBody = listRes.json() as { hostId: string; processes: RemoteAgentProcess[] };
+      assert.equal(listBody.hostId, hostId);
+      assert.deepEqual(listBody.processes, sampleProcesses);
+      assert.ok(Array.isArray(listRunsArg), 'active remote runs must be forwarded to listAgentProcesses');
+
+      // Seed metricsCache via probe so kill can update cached metrics.
+      const probeMetrics: HostMetrics = {
+        hostId,
+        online: true,
+        remoteWorkspaces: [],
+        agentProcesses: sampleProcesses,
+        checkedAt: new Date().toISOString(),
+      };
+      ctx.ops.probeMetrics = async () => probeMetrics;
+      const metricsRes = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/hosts/metrics',
+        headers: auth,
+      });
+      assert.equal(metricsRes.statusCode, 200);
+
+      const remaining: RemoteAgentProcess[] = [];
+      let killOpts: { pids?: number[]; killOrphansOnly?: boolean; activeRuns?: unknown } | undefined;
+      ctx.ops.killAgentProcesses = async (_host, opts) => {
+        killOpts = opts;
+        return {
+          hostId,
+          requested: opts.pids ?? [1234],
+          killed: opts.pids ?? [1234],
+          skipped: [],
+          remaining,
+        };
+      };
+      const killRes = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/hosts/${hostId}/processes/kill`,
+        headers: auth,
+        payload: JSON.stringify({ killOrphansOnly: true }),
+      });
+      assert.equal(killRes.statusCode, 200);
+      const killBody = killRes.json() as { result: { hostId: string; killed: number[] }; metrics?: HostMetrics };
+      assert.equal(killBody.result.hostId, hostId);
+      assert.deepEqual(killBody.metrics?.agentProcesses, remaining);
+      assert.equal(killOpts?.killOrphansOnly, true);
+      assert.ok(Array.isArray(killOpts?.activeRuns), 'active remote runs must be forwarded to killAgentProcesses');
+
+      const bootRes = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/bootstrap',
+        headers: auth,
+      });
+      assert.equal(bootRes.statusCode, 200);
+      const cachedMetrics = (bootRes.json() as { hostMetrics: HostMetrics[] }).hostMetrics.find(
+        (m) => m.hostId === hostId
+      );
+      assert.deepEqual(cachedMetrics?.agentProcesses, remaining);
+
+      // Pipeline retry: unknown -> 404, running -> 400, failed -> 200 and resumes.
+      const missingRetry = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/pipelines/pipe_missing/retry',
+        headers: auth,
+        payload: '{}',
+      });
+      assert.equal(missingRetry.statusCode, 404);
+
+      const now = new Date().toISOString();
+      const runningRecord: PipelineRunRecord = {
+        id: 'pipe_running_test',
+        projectId: 'proj-1',
+        projectPath: tmp,
+        name: 'Running',
+        userGoal: 'goal',
+        status: 'running',
+        steps: [
+          {
+            id: 's1',
+            label: 'S1',
+            hostId,
+            engine: 'claude',
+            promptTemplate: '{{goal}}',
+            status: 'running',
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
+      ctx.store.savePipeline(runningRecord);
+      const retryRunning = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/pipelines/pipe_running_test/retry',
+        headers: auth,
+        payload: '{}',
+      });
+      assert.equal(retryRunning.statusCode, 400);
+
+      const failedRecord: PipelineRunRecord = {
+        id: 'pipe_failed_test',
+        projectId: 'proj-1',
+        projectPath: tmp,
+        name: 'Failed',
+        userGoal: 'goal-retry',
+        status: 'failed',
+        steps: [
+          {
+            id: 's1',
+            label: 'S1',
+            hostId,
+            engine: 'claude',
+            promptTemplate: '{{goal}}',
+            status: 'done',
+            threadId: 'th_done',
+            outputSummary: 'done-output',
+          },
+          {
+            id: 's2',
+            label: 'S2',
+            hostId,
+            engine: 'claude',
+            promptTemplate: '{{prev_output}}',
+            status: 'failed',
+            outputSummary: 'err',
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
+      ctx.store.savePipeline(failedRecord);
+
+      const dispatched: PipelineSendInput[] = [];
+      ctx.dispatcher.sendPrompt = async (input) => {
+        dispatched.push(input);
+        ctx.store.addMessage({
+          threadId: input.threadId,
+          role: 'assistant',
+          kind: 'text',
+          content: 'retried-output',
+        });
+        return { thread: ctx.store.getThread(input.threadId)! };
+      };
+      ctx.dispatcher.waitForCompletion = async () => undefined;
+
+      const retryOk = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/pipelines/pipe_failed_test/retry',
+        headers: auth,
+        payload: '{}',
+      });
+      assert.equal(retryOk.statusCode, 200);
+      const retryBody = retryOk.json() as { pipeline: PipelineRunRecord };
+      assert.equal(retryBody.pipeline.id, 'pipe_failed_test');
+      await waitUntil(
+        () => ctx.store.listPipelines().find((p) => p.id === 'pipe_failed_test')?.status === 'done',
+        4000,
+        'HTTP-retried pipeline done'
+      );
+      const finalPipeline = ctx.store.listPipelines().find((p) => p.id === 'pipe_failed_test')!;
+      assert.equal(finalPipeline.status, 'done');
+      assert.equal(finalPipeline.steps[0].outputSummary, 'done-output');
+      assert.equal(finalPipeline.steps[1].outputSummary, 'retried-output');
+      assert.equal(dispatched.length, 1, 'only the failed step should be dispatched on retry');
+      assert.equal(dispatched[0].prompt, 'done-output');
+    } finally {
+      await ctx.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
