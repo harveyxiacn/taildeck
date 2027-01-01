@@ -26,6 +26,7 @@ import { AgentDispatcher } from './agents/dispatcher.js';
 import { extractMemoriesFromThread } from './agents/memory.js';
 import { PipelineRunner } from './agents/pipeline.js';
 import { TailDeckStore } from './db/store.js';
+import { buildContentDisposition, WorkstationFileService } from './files/fileService.js';
 import { GitEngine } from './git/gitEngine.js';
 import { LocalRunner } from './hosts/localRunner.js';
 import { HostOpsManager } from './hosts/ops.js';
@@ -64,7 +65,19 @@ export interface TailDeckAppContext {
   ops: HostOpsManager;
   runner: LocalRunner;
   dispatcher: AgentDispatcher;
+  fileService: WorkstationFileService;
   close: () => Promise<void>;
+}
+
+function sendFileServiceError(reply: FastifyReply, err: unknown) {
+  const e = err as { statusCode?: number; code?: string; message?: string; bytesReceived?: number };
+  let status = typeof e?.statusCode === 'number' && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 400;
+  if (e?.code === 'ENOENT') status = 404;
+  else if (e?.code === 'EACCES' || e?.code === 'EPERM') status = 403;
+  else if (e?.code === 'EEXIST') status = 409;
+  const payload: Record<string, unknown> = { error: e?.message || String(err) };
+  if (typeof e?.bytesReceived === 'number') payload.bytesReceived = e.bytesReceived;
+  return reply.code(status).send(payload);
 }
 
 export async function createTailDeckServer(options: {
@@ -134,6 +147,7 @@ export async function createTailDeckServer(options: {
 
   const dispatcher = new AgentDispatcher(configManager, store, mutagen, git, gitNative, broadcast);
   const pipelineRunner = new PipelineRunner(configManager, store, dispatcher, broadcast);
+  const fileService = new WorkstationFileService(configManager, broadcast);
 
   const app = Fastify({ logger: false, bodyLimit: 15 * 1024 * 1024 });
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
@@ -1384,6 +1398,188 @@ export async function createTailDeckServer(options: {
     return res;
   });
 
+  // --- v0.4 LAN File Browser & Cross-Machine Transfer Center ---
+  app.get('/api/files/nodes', { preHandler: requireAuth }, async () => ({
+    nodes: fileService.listNodes(),
+  }));
+
+  app.get('/api/files/list', { preHandler: requireAuth }, async (req, reply) => {
+    const { nodeId, path: dirPath } = (req.query || {}) as { nodeId?: string; path?: string };
+    if (!nodeId) return reply.code(400).send({ error: '缺少 nodeId 参数' });
+    try {
+      return await fileService.listDir(nodeId, dirPath);
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.get('/api/files/preview', { preHandler: requireAuth }, async (req, reply) => {
+    const { nodeId, path: filePath } = (req.query || {}) as { nodeId?: string; path?: string };
+    if (!nodeId || !filePath) return reply.code(400).send({ error: '缺少 nodeId 或 path 参数' });
+    try {
+      return await fileService.previewFile(nodeId, filePath);
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.get('/api/files/download', { preHandler: requireAuth }, async (req, reply) => {
+    const { nodeId, path: filePath, inline } = (req.query || {}) as {
+      nodeId?: string;
+      path?: string;
+      inline?: string;
+    };
+    if (!nodeId || !filePath) return reply.code(400).send({ error: '缺少 nodeId 或 path 参数' });
+    try {
+      const dl = await fileService.openDownload(nodeId, filePath);
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        dl.cleanup();
+      };
+      req.raw.once('close', cleanup);
+      dl.stream.once('close', cleanup);
+      dl.stream.once('error', cleanup);
+      reply.header('Content-Type', dl.mimeType);
+      reply.header('Content-Disposition', buildContentDisposition(dl.fileName, inline === '1' || inline === 'true'));
+      reply.header('Cache-Control', 'no-store');
+      if (typeof dl.size === 'number' && !dl.isDir) {
+        reply.header('Content-Length', String(dl.size));
+      }
+      return reply.send(dl.stream);
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.post('/api/files/mkdir', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { nodeId?: string; parentPath?: string; name?: string };
+    if (!body.nodeId || !body.parentPath || !body.name) {
+      return reply.code(400).send({ error: '缺少 nodeId、parentPath 或 name 参数' });
+    }
+    try {
+      return await fileService.mkdir(body.nodeId, body.parentPath, body.name);
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.post('/api/files/rename', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { nodeId?: string; path?: string; newName?: string };
+    if (!body.nodeId || !body.path || !body.newName) {
+      return reply.code(400).send({ error: '缺少 nodeId、path 或 newName 参数' });
+    }
+    try {
+      return await fileService.rename(body.nodeId, body.path, body.newName);
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.post('/api/files/delete', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { nodeId?: string; paths?: string[] };
+    if (!body.nodeId || !Array.isArray(body.paths) || body.paths.length === 0) {
+      return reply.code(400).send({ error: '缺少 nodeId 或 paths 参数' });
+    }
+    try {
+      return await fileService.remove(body.nodeId, body.paths);
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.post('/api/files/upload/init', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as {
+      nodeId?: string;
+      destDir?: string;
+      fileName?: string;
+      totalSize?: number;
+      overwrite?: boolean;
+    };
+    if (!body.nodeId || !body.destDir || !body.fileName || typeof body.totalSize !== 'number') {
+      return reply.code(400).send({ error: '缺少上传初始化必要参数' });
+    }
+    try {
+      return await fileService.initUpload({
+        nodeId: body.nodeId,
+        destDir: body.destDir,
+        fileName: body.fileName,
+        totalSize: body.totalSize,
+        overwrite: Boolean(body.overwrite),
+      });
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.put('/api/files/upload/:uploadId/chunk', { preHandler: requireAuth }, async (req, reply) => {
+    const { uploadId } = req.params as { uploadId: string };
+    const { offset } = (req.query || {}) as { offset?: string };
+    const parsedOffset = Number(offset);
+    if (!Number.isSafeInteger(parsedOffset) || parsedOffset < 0) {
+      return reply.code(400).send({ error: '非法的分片 offset 参数' });
+    }
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    try {
+      return await fileService.writeUploadChunk(uploadId, parsedOffset, buf);
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.post('/api/files/upload/:uploadId/complete', { preHandler: requireAuth }, async (req, reply) => {
+    const { uploadId } = req.params as { uploadId: string };
+    try {
+      return await fileService.completeUpload(uploadId);
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.delete('/api/files/upload/:uploadId', { preHandler: requireAuth }, async (req, reply) => {
+    const { uploadId } = req.params as { uploadId: string };
+    try {
+      return await fileService.abortUpload(uploadId);
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.get('/api/files/transfers', { preHandler: requireAuth }, async () => ({
+    jobs: fileService.listTransfers(),
+  }));
+
+  app.post('/api/files/transfer', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as {
+      sourceNodeId?: string;
+      sourcePath?: string;
+      destNodeId?: string;
+      destPath?: string;
+      overwrite?: boolean;
+    };
+    if (!body.sourceNodeId || !body.sourcePath || !body.destNodeId || !body.destPath) {
+      return reply.code(400).send({ error: '缺少源或目标路径参数' });
+    }
+    try {
+      const job = await fileService.startTransfer({
+        sourceNodeId: body.sourceNodeId,
+        sourcePath: body.sourcePath,
+        destNodeId: body.destNodeId,
+        destPath: body.destPath,
+        overwrite: Boolean(body.overwrite),
+      });
+      return { job };
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.post('/api/files/transfers/:jobId/abort', { preHandler: requireAuth }, async (req) => {
+    const { jobId } = req.params as { jobId: string };
+    return { aborted: fileService.abortTransfer(jobId) };
+  });
+
   // Main live WebSocket event bus
   app.get('/ws', { websocket: true }, (socket, req) => {
     const ws = socket as unknown as WsSocket;
@@ -1479,8 +1675,10 @@ export async function createTailDeckServer(options: {
     ops,
     runner,
     dispatcher,
+    fileService,
     close: async () => {
       portForwards.stopAll();
+      await fileService.close().catch(() => {});
       for (const c of wsClients) {
         try {
           c.close();

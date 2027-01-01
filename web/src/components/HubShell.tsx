@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Cloud,
   Copy,
+  FolderOpen,
   KeyRound,
   Laptop,
   LogOut,
@@ -56,6 +57,9 @@ const HubDirectTerminal = lazy(() =>
 );
 const ThemeStudioModal = lazy(() =>
   import('./ThemeStudioModal').then((m) => ({ default: m.ThemeStudioModal }))
+);
+const FileTransferModal = lazy(() =>
+  import('./FileTransferModal').then((m) => ({ default: m.FileTransferModal }))
 );
 
 type ShellBootState = 'probing' | 'direct-app' | 'hub-login' | 'hub-dashboard' | 'hub-node-app';
@@ -301,8 +305,9 @@ export const HubShell: React.FC = () => {
   const [generatedPair, setGeneratedPair] = useState<HubPairingCode | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Theme studio
+  // Theme studio & File Center
   const [themeOpen, setThemeOpen] = useState(false);
+  const [fileBrowserTarget, setFileBrowserTarget] = useState<{ leftNodeId?: string } | null>(null);
   const [themePref, setThemePref] = useState<ThemePreference>(() => loadSavedThemePref());
 
   const copyText = (id: string, text: string) => {
@@ -414,6 +419,7 @@ export const HubShell: React.FC = () => {
     autoRefresh &&
     state === 'hub-dashboard' &&
     !terminalTarget &&
+    !fileBrowserTarget &&
     !editingNode &&
     !addNodeOpen &&
     !devicesOpen &&
@@ -456,6 +462,8 @@ export const HubShell: React.FC = () => {
     const maybePromise = capApp.addListener('backButton', () => {
       if (terminalTarget) {
         setTerminalTarget(null);
+      } else if (fileBrowserTarget) {
+        setFileBrowserTarget(null);
       } else if (editingNode) {
         setEditingNode(null);
       } else if (addNodeOpen) {
@@ -480,7 +488,7 @@ export const HubShell: React.FC = () => {
     return () => {
       handle?.remove();
     };
-  }, [isNative, terminalTarget, editingNode, addNodeOpen, devicesOpen, themeOpen, state]);
+  }, [isNative, terminalTarget, fileBrowserTarget, editingNode, addNodeOpen, devicesOpen, themeOpen, state]);
 
   const handlePairCodeChange = (raw: string) => {
     if (/^(taildeck:\/\/pair|https?:\/\/)/i.test(raw.trim())) {
@@ -959,6 +967,14 @@ export const HubShell: React.FC = () => {
 
           <div className="flex items-center gap-1.5">
             <button
+              onClick={() => setFileBrowserTarget({})}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25"
+              title="浏览与跨机器传输 Tailscale 局域网文件"
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">文件中心</span>
+            </button>
+            <button
               onClick={() => setAddNodeOpen(true)}
               className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
               title="手动添加自定义机器（支持非 Tailscale / WireGuard / 公网 VPS）"
@@ -1194,6 +1210,15 @@ export const HubShell: React.FC = () => {
                             工作台
                           </button>
                         )}
+                        <button
+                          disabled={!node.online || (!node.isSelf && !node.sshReachable && !(node.taildeckReachable && node.hasToken))}
+                          onClick={() => setFileBrowserTarget({ leftNodeId: node.id })}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                          title="浏览并传输该机器上的文件"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          文件
+                        </button>
                         <button
                           disabled={!node.online || (!node.isSelf && !node.sshReachable)}
                           onClick={() => setTerminalTarget({ node, mode: 'shell' })}
@@ -1614,6 +1639,14 @@ export const HubShell: React.FC = () => {
               saveThemePref(next);
               applyThemeToDocument(next);
             }}
+          />
+        )}
+        {fileBrowserTarget && (
+          <FileTransferModal
+            open={Boolean(fileBrowserTarget)}
+            onClose={() => setFileBrowserTarget(null)}
+            scope="hub"
+            initialLeftNodeId={fileBrowserTarget.leftNodeId}
           />
         )}
       </Suspense>

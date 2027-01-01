@@ -35,6 +35,12 @@ import { ConfigManager } from './platform/config.js';
 import { execBin, shQuote, streamFileToProcess } from './platform/env.js';
 import { buildSshArgs, execSshControl } from './platform/ssh.js';
 import { resolveSshConfig } from './platform/sshConfig.js';
+import {
+  buildContentDisposition,
+  guessMimeType,
+  isProtectedPath,
+  validateSegmentName,
+} from './files/fileService.js';
 import { createTailDeckServer } from './server.js';
 import { GitNativeSyncManager } from './sync/gitNative.js';
 import {
@@ -2609,6 +2615,215 @@ describe('v0.3 prompt queue, activity API, usage byModel/byDay & dailyBudgetUsd'
       });
       assert.equal(clearRes.statusCode, 200);
       assert.equal((clearRes.json() as { config: { dailyBudgetUsd?: number } }).config.dailyBudgetUsd, undefined);
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v0.4 LAN File Browser & Cross-Machine Transfer Center', () => {
+  it('validates filenames, guards protected roots, guesses MIME types, and formats UTF-8 Content-Disposition', () => {
+    assert.equal(validateSegmentName('report-2027.pdf'), 'report-2027.pdf');
+    assert.equal(validateSegmentName('中文目录'), '中文目录');
+    for (const bad of ['', '.', '..', 'a/b', 'a\\b', 'bad\0name', 'line\nbreak']) {
+      assert.throws(() => validateSegmentName(bad), `expected ${JSON.stringify(bad)} to be rejected`);
+    }
+
+    assert.equal(isProtectedPath('/', '/home/harvey'), true);
+    assert.equal(isProtectedPath('/home/harvey', '/home/harvey'), true);
+    assert.equal(isProtectedPath('/home', '/home/harvey'), true);
+    assert.equal(isProtectedPath('/home/harvey/docs/a.txt', '/home/harvey'), false);
+
+    assert.equal(guessMimeType('demo.webp'), 'image/webp');
+    assert.equal(guessMimeType('app.ts'), 'text/plain');
+    assert.equal(guessMimeType('data.json'), 'application/json');
+    const disp = buildContentDisposition('三国日志.txt');
+    assert.ok(disp.startsWith('attachment;'));
+    assert.ok(disp.includes("filename*=UTF-8''"));
+  });
+
+  it('supports list, preview, mkdir, rename, chunked upload, conflict 409, streaming file/dir download, copy job & protected delete', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-files-v04-'));
+    const cfgPath = path.join(tmp, 'config.json');
+    const dbPath = path.join(tmp, 'taildeck.sqlite');
+    const workDir = path.join(tmp, 'work');
+    const destDir = path.join(tmp, 'dest');
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(destDir, { recursive: true });
+
+    const ctx = await createTailDeckServer({ configPath: cfgPath, dbPath });
+    try {
+      const token = ctx.configManager.get().accessToken;
+      const auth = { authorization: `Bearer ${token}` };
+
+      // 1. Nodes list contains local workstation
+      const nodesRes = await ctx.app.inject({ method: 'GET', url: '/api/files/nodes', headers: auth });
+      assert.equal(nodesRes.statusCode, 200);
+      const nodes = (nodesRes.json() as { nodes: Array<{ id: string; kind: string }> }).nodes;
+      assert.ok(nodes.some((n) => n.id === 'local' && n.kind === 'local'));
+
+      // 2. mkdir & list
+      const mkRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/files/mkdir',
+        headers: auth,
+        payload: { nodeId: 'local', parentPath: workDir, name: 'subdir' },
+      });
+      assert.equal(mkRes.statusCode, 200);
+      const subDirPath = (mkRes.json() as { path: string }).path;
+      assert.ok(fs.existsSync(subDirPath));
+
+      // 3. Multi-chunk upload (2 chunks) + SHA-256 verification
+      const payload = Buffer.concat([Buffer.from('Hello TailDeck v0.4!\n'), crypto.randomBytes(64 * 1024)]);
+      const initRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/files/upload/init',
+        headers: auth,
+        payload: { nodeId: 'local', destDir: subDirPath, fileName: 'bundle.bin', totalSize: payload.length },
+      });
+      assert.equal(initRes.statusCode, 200);
+      const { uploadId, finalPath } = initRes.json() as { uploadId: string; finalPath: string };
+
+      const split = 20_000;
+      const c1 = await ctx.app.inject({
+        method: 'PUT',
+        url: `/api/files/upload/${uploadId}/chunk?offset=0`,
+        headers: { ...auth, 'content-type': 'application/octet-stream' },
+        payload: payload.subarray(0, split),
+      });
+      assert.equal(c1.statusCode, 200);
+
+      const c2 = await ctx.app.inject({
+        method: 'PUT',
+        url: `/api/files/upload/${uploadId}/chunk?offset=${split}`,
+        headers: { ...auth, 'content-type': 'application/octet-stream' },
+        payload: payload.subarray(split),
+      });
+      assert.equal(c2.statusCode, 200);
+
+      const doneRes = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/files/upload/${uploadId}/complete`,
+        headers: auth,
+        payload: {},
+      });
+      assert.equal(doneRes.statusCode, 200);
+      assert.ok(fs.readFileSync(finalPath).equals(payload), 'reassembled chunked upload must match byte-for-byte');
+
+      // 4. Conflict 409 when uploading same filename without overwrite
+      const conflictRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/files/upload/init',
+        headers: auth,
+        payload: { nodeId: 'local', destDir: subDirPath, fileName: 'bundle.bin', totalSize: 4 },
+      });
+      assert.equal(conflictRes.statusCode, 409);
+
+      // 5. Aborted upload cleans up .part file
+      const abInit = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/files/upload/init',
+        headers: auth,
+        payload: { nodeId: 'local', destDir: subDirPath, fileName: 'aborted.bin', totalSize: 100 },
+      });
+      const abId = (abInit.json() as { uploadId: string }).uploadId;
+      await ctx.app.inject({
+        method: 'PUT',
+        url: `/api/files/upload/${abId}/chunk?offset=0`,
+        headers: { ...auth, 'content-type': 'application/octet-stream' },
+        payload: Buffer.from('partial'),
+      });
+      const abDel = await ctx.app.inject({ method: 'DELETE', url: `/api/files/upload/${abId}`, headers: auth });
+      assert.equal(abDel.statusCode, 200);
+      assert.equal(fs.readdirSync(subDirPath).filter((f) => f.endsWith('.part')).length, 0);
+
+      // 6. Preview text & binary detection + streaming download (file + dir tar.gz)
+      const notePath = path.join(subDirPath, 'note.txt');
+      fs.writeFileSync(notePath, '你好 TailDeck 文件中心\nLine 2\n', 'utf8');
+      const prevRes = await ctx.app.inject({
+        method: 'GET',
+        url: `/api/files/preview?nodeId=local&path=${encodeURIComponent(notePath)}`,
+        headers: auth,
+      });
+      assert.equal(prevRes.statusCode, 200);
+      assert.equal((prevRes.json() as { previewKind: string }).previewKind, 'text');
+      assert.ok((prevRes.json() as { content: string }).content.includes('你好 TailDeck'));
+
+      const dlFileRes = await ctx.app.inject({
+        method: 'GET',
+        url: `/api/files/download?nodeId=local&path=${encodeURIComponent(finalPath)}`,
+        headers: auth,
+      });
+      assert.equal(dlFileRes.statusCode, 200);
+      assert.ok(dlFileRes.rawPayload.equals(payload));
+
+      const dlDirRes = await ctx.app.inject({
+        method: 'GET',
+        url: `/api/files/download?nodeId=local&path=${encodeURIComponent(subDirPath)}`,
+        headers: auth,
+      });
+      assert.equal(dlDirRes.statusCode, 200);
+      assert.equal(dlDirRes.headers['content-type'], 'application/gzip');
+      // Gzip magic bytes 1f 8b
+      assert.equal(dlDirRes.rawPayload[0], 0x1f);
+      assert.equal(dlDirRes.rawPayload[1], 0x8b);
+
+      // 7. Transfer job (copy directory local -> local destDir)
+      const txRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/files/transfer',
+        headers: auth,
+        payload: {
+          sourceNodeId: 'local',
+          sourcePath: subDirPath,
+          destNodeId: 'local',
+          destPath: destDir,
+        },
+      });
+      assert.equal(txRes.statusCode, 200);
+      const { job } = txRes.json() as { job: { id: string } };
+      await waitUntil(
+        () => ctx.fileService.listTransfers().find((j) => j.id === job.id)?.status === 'done',
+        5000,
+        'directory copy transfer done'
+      );
+      const listRes = await ctx.app.inject({ method: 'GET', url: '/api/files/transfers', headers: auth });
+      assert.equal(listRes.statusCode, 200);
+      assert.ok(
+        (listRes.json() as { jobs: Array<{ id: string; status: string }> }).jobs.some(
+          (j) => j.id === job.id && j.status === 'done'
+        )
+      );
+      assert.ok(fs.readFileSync(path.join(destDir, 'subdir', 'bundle.bin')).equals(payload));
+
+      // 8. Rename + protected root delete rejection + normal delete
+      const renRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/files/rename',
+        headers: auth,
+        payload: { nodeId: 'local', path: notePath, newName: 'renamed.txt' },
+      });
+      assert.equal(renRes.statusCode, 200);
+      const renamedPath = (renRes.json() as { path: string }).path;
+      assert.ok(fs.existsSync(renamedPath));
+
+      const badDel = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/files/delete',
+        headers: auth,
+        payload: { nodeId: 'local', paths: ['/'] },
+      });
+      assert.ok(badDel.statusCode >= 400, 'deleting root / must be rejected');
+
+      const okDel = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/files/delete',
+        headers: auth,
+        payload: { nodeId: 'local', paths: [renamedPath] },
+      });
+      assert.equal(okDel.statusCode, 200);
+      assert.equal(fs.existsSync(renamedPath), false);
     } finally {
       await ctx.close();
       fs.rmSync(tmp, { recursive: true, force: true });

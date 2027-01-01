@@ -5,6 +5,12 @@ import type {
   AgentRoleConfig,
   AuditLogRecord,
   CheckpointRecord,
+  ChunkedUploadInitResult,
+  FileBrowserEntry,
+  FileBrowserNode,
+  FileListResult,
+  FilePreviewResult,
+  FileTransferJob,
   GitDiffFile,
   GitStatusPayload,
   HostConfig,
@@ -887,3 +893,162 @@ export const api = {
       body: JSON.stringify(body),
     }),
 };
+
+export type FileApiScope = 'workstation' | 'hub';
+
+export interface FileUploadProgress {
+  loaded: number;
+  total: number;
+  speedBps: number;
+}
+
+export interface FileClient {
+  listNodes: () => Promise<{ nodes: FileBrowserNode[] }>;
+  list: (nodeId: string, dirPath?: string) => Promise<FileListResult>;
+  preview: (nodeId: string, filePath: string) => Promise<FilePreviewResult>;
+  downloadUrl: (nodeId: string, filePath: string, inline?: boolean) => string;
+  mkdir: (nodeId: string, parentPath: string, name: string) => Promise<{ ok: boolean; path: string }>;
+  rename: (nodeId: string, filePath: string, newName: string) => Promise<{ ok: boolean; path: string }>;
+  remove: (nodeId: string, paths: string[]) => Promise<{ ok: boolean; removed: string[] }>;
+  uploadFileChunked: (
+    nodeId: string,
+    destDir: string,
+    file: File,
+    opts?: {
+      overwrite?: boolean;
+      onProgress?: (p: FileUploadProgress) => void;
+      signal?: AbortSignal;
+    }
+  ) => Promise<{ ok: boolean; entry?: FileBrowserEntry; path: string }>;
+  listTransfers: () => Promise<{ jobs: FileTransferJob[] }>;
+  startTransfer: (body: {
+    sourceNodeId: string;
+    sourcePath: string;
+    destNodeId: string;
+    destPath: string;
+    overwrite?: boolean;
+  }) => Promise<{ job: FileTransferJob }>;
+  abortTransfer: (jobId: string) => Promise<{ aborted: boolean }>;
+}
+
+/**
+ * Unified File Browser & Cross-Machine Transfer API client.
+ * Works identically in workstation mode (/api/files/*) and Hub/mobile mode (/hub/api/files/*).
+ */
+export function createFileClient(scope: FileApiScope): FileClient {
+  const resolveUrl = (subPath: string): string => {
+    if (scope === 'hub') {
+      const base = getActiveBaseUrl();
+      return `${base}/hub/api/files${subPath}`;
+    }
+    return resolveNodeApiPath(`/api/files${subPath}`);
+  };
+
+  const callJson = <T>(subPath: string, init: RequestInit = {}): Promise<T> =>
+    rawRequest<T>(resolveUrl(subPath), getSavedToken(), init);
+
+  return {
+    listNodes: () => callJson<{ nodes: FileBrowserNode[] }>('/nodes'),
+    list: (nodeId, dirPath) => {
+      const qs = new URLSearchParams({ nodeId });
+      if (dirPath !== undefined && dirPath !== '') qs.set('path', dirPath);
+      return callJson<FileListResult>(`/list?${qs.toString()}`);
+    },
+    preview: (nodeId, filePath) => {
+      const qs = new URLSearchParams({ nodeId, path: filePath });
+      return callJson<FilePreviewResult>(`/preview?${qs.toString()}`);
+    },
+    downloadUrl: (nodeId, filePath, inline = false) => {
+      const qs = new URLSearchParams({ nodeId, path: filePath });
+      if (inline) qs.set('inline', '1');
+      const token = getSavedToken();
+      if (token) qs.set('token', token);
+      return resolveUrl(`/download?${qs.toString()}`);
+    },
+    mkdir: (nodeId, parentPath, name) =>
+      callJson<{ ok: boolean; path: string }>('/mkdir', {
+        method: 'POST',
+        body: JSON.stringify({ nodeId, parentPath, name }),
+      }),
+    rename: (nodeId, filePath, newName) =>
+      callJson<{ ok: boolean; path: string }>('/rename', {
+        method: 'POST',
+        body: JSON.stringify({ nodeId, path: filePath, newName }),
+      }),
+    remove: (nodeId, paths) =>
+      callJson<{ ok: boolean; removed: string[] }>('/delete', {
+        method: 'POST',
+        body: JSON.stringify({ nodeId, paths }),
+      }),
+    uploadFileChunked: async (nodeId, destDir, file, opts = {}) => {
+      const init = await callJson<ChunkedUploadInitResult>('/upload/init', {
+        method: 'POST',
+        body: JSON.stringify({
+          nodeId,
+          destDir,
+          fileName: file.name || 'upload.bin',
+          totalSize: file.size,
+          overwrite: Boolean(opts.overwrite),
+        }),
+        signal: opts.signal,
+      });
+
+      const chunkSize = Math.max(256 * 1024, Math.min(init.chunkSize || 4 * 1024 * 1024, 8 * 1024 * 1024));
+      const startedAt = Date.now();
+      let offset = 0;
+
+      try {
+        while (offset < file.size) {
+          if (opts.signal?.aborted) {
+            throw new DOMException('上传已取消', 'AbortError');
+          }
+          const end = Math.min(file.size, offset + chunkSize);
+          const slice = file.slice(offset, end);
+          const token = getSavedToken();
+          const res = await fetch(resolveUrl(`/upload/${encodeURIComponent(init.uploadId)}/chunk?offset=${offset}`), {
+            method: 'PUT',
+            headers: {
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              'Content-Type': 'application/octet-stream',
+            },
+            body: slice,
+            signal: opts.signal,
+          });
+          if (!res.ok) {
+            const errData = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+            throw new HttpError(res.status, errData.message || errData.error || `分片上传失败 (HTTP ${res.status})`);
+          }
+          offset = end;
+          const elapsedSec = Math.max(0.05, (Date.now() - startedAt) / 1000);
+          opts.onProgress?.({ loaded: offset, total: file.size, speedBps: Math.round(offset / elapsedSec) });
+        }
+
+        if (file.size === 0) {
+          opts.onProgress?.({ loaded: 0, total: 0, speedBps: 0 });
+        }
+
+        return await callJson<{ ok: boolean; entry?: FileBrowserEntry; path: string }>(
+          `/upload/${encodeURIComponent(init.uploadId)}/complete`,
+          { method: 'POST', body: '{}', signal: opts.signal }
+        );
+      } catch (err) {
+        // Best-effort cleanup of abandoned partial upload
+        void rawRequest(resolveUrl(`/upload/${encodeURIComponent(init.uploadId)}`), getSavedToken(), {
+          method: 'DELETE',
+        }).catch(() => undefined);
+        throw err;
+      }
+    },
+    listTransfers: () => callJson<{ jobs: FileTransferJob[] }>('/transfers'),
+    startTransfer: (body) =>
+      callJson<{ job: FileTransferJob }>('/transfer', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+    abortTransfer: (jobId) =>
+      callJson<{ aborted: boolean }>(`/transfers/${encodeURIComponent(jobId)}/abort`, {
+        method: 'POST',
+        body: '{}',
+      }),
+  };
+}

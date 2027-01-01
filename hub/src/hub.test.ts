@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { parseHubAgentProcesses, parseMetricsOutput } from './discovery.js';
+import { isHubProtectedPath, validateHubSegmentName } from './files.js';
 import { createTailDeckHubServer } from './server.js';
 
 test('TailDeck Hub: auth, pairing, device revocation, node registration & HTTP proxy', async () => {
@@ -206,4 +207,82 @@ test('TailDeck Hub: parseHubAgentProcesses & parseMetricsOutput distinguish TD_P
   const direct = parseHubAgentProcesses('900 1 - 00:01 0.1 0.1 /usr/local/bin/claude -p');
   assert.equal(direct.length, 1);
   assert.equal(direct[0].orphan, true);
+});
+
+test('TailDeck Hub: v0.4 File Center routes (auth, self browse, chunked upload, download & protected paths)', async () => {
+  process.env.TAILDECK_HUB_DISABLE_TAILSCALE = '1';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taildeck-hub-files-'));
+  const configPath = path.join(tmpDir, 'hub.json');
+  const workDir = path.join(tmpDir, 'self-work');
+  fs.mkdirSync(workDir, { recursive: true });
+
+  assert.throws(() => validateHubSegmentName('../escape'));
+  assert.equal(isHubProtectedPath('/', '/home/ubuntu'), true);
+  assert.equal(isHubProtectedPath('/home/ubuntu/ok.txt', '/home/ubuntu'), false);
+
+  const ctx = await createTailDeckHubServer({ configPath });
+  const adminSecret = ctx.configManager.get().adminSecret;
+  const auth = { authorization: `Bearer ${adminSecret}` };
+
+  try {
+    // 1. Unauthorized blocked
+    const unauth = await ctx.app.inject({ method: 'GET', url: '/hub/api/files/nodes' });
+    assert.equal(unauth.statusCode, 401);
+
+    // 2. Discover self node
+    const nodesRes = await ctx.app.inject({ method: 'GET', url: '/hub/api/files/nodes', headers: auth });
+    assert.equal(nodesRes.statusCode, 200);
+    const selfNode = (nodesRes.json() as { nodes: Array<{ id: string; kind: string }> }).nodes.find(
+      (n) => n.kind === 'local'
+    );
+    assert.ok(selfNode, 'Hub should expose local self node for file browsing');
+
+    // 3. Chunked upload -> preview -> streaming download -> delete on Hub self node
+    const data = Buffer.from('Hub file transfer payload 2027!\n', 'utf8');
+    const initRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/hub/api/files/upload/init',
+      headers: auth,
+      payload: { nodeId: selfNode.id, destDir: workDir, fileName: 'hub-hello.txt', totalSize: data.length },
+    });
+    assert.equal(initRes.statusCode, 200);
+    const { uploadId, finalPath } = initRes.json() as { uploadId: string; finalPath: string };
+
+    const chunkRes = await ctx.app.inject({
+      method: 'PUT',
+      url: `/hub/api/files/upload/${uploadId}/chunk?offset=0`,
+      headers: { ...auth, 'content-type': 'application/octet-stream' },
+      payload: data,
+    });
+    assert.equal(chunkRes.statusCode, 200);
+
+    const completeRes = await ctx.app.inject({
+      method: 'POST',
+      url: `/hub/api/files/upload/${uploadId}/complete`,
+      headers: auth,
+      payload: {},
+    });
+    assert.equal(completeRes.statusCode, 200);
+
+    const dlRes = await ctx.app.inject({
+      method: 'GET',
+      url: `/hub/api/files/download?nodeId=${encodeURIComponent(selfNode.id)}&path=${encodeURIComponent(finalPath)}`,
+      headers: auth,
+    });
+    assert.equal(dlRes.statusCode, 200);
+    assert.ok(dlRes.rawPayload.equals(data));
+
+    const delRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/hub/api/files/delete',
+      headers: auth,
+      payload: { nodeId: selfNode.id, paths: [finalPath] },
+    });
+    assert.equal(delRes.statusCode, 200);
+    assert.equal(fs.existsSync(finalPath), false);
+  } finally {
+    await ctx.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    delete process.env.TAILDECK_HUB_DISABLE_TAILSCALE;
+  }
 });

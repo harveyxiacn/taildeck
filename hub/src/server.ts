@@ -10,6 +10,7 @@ import type WebSocket from 'ws';
 import { sanitizeSlug } from '@taildeck/shared';
 import { HubConfigManager } from './config.js';
 import { HubNodeDiscovery, readPublicKeyText } from './discovery.js';
+import { HubFileService } from './files.js';
 import { proxyHttpToNode, proxyWsToNode } from './proxy.js';
 import { attachLocalHubPty, attachRemoteHubSshPty, type HubTerminalMode } from './terminal.js';
 
@@ -17,7 +18,25 @@ export interface TailDeckHubContext {
   app: FastifyInstance;
   configManager: HubConfigManager;
   discovery: HubNodeDiscovery;
+  files: HubFileService;
   close: () => Promise<void>;
+}
+
+function hubContentDisposition(fileName: string, inline = false): string {
+  const safe = fileName.replace(/[\r\n"\\]/g, '_') || 'download';
+  const ascii = safe.replace(/[^\x20-\x7E]/g, '_') || 'download';
+  return `${inline ? 'inline' : 'attachment'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(safe)}`;
+}
+
+function sendHubFileError(reply: FastifyReply, err: unknown) {
+  const e = err as { statusCode?: number; code?: string; message?: string; bytesReceived?: number };
+  let status = typeof e?.statusCode === 'number' && e.statusCode >= 400 && e.statusCode < 600 ? e.statusCode : 400;
+  if (e?.code === 'ENOENT') status = 404;
+  else if (e?.code === 'EACCES' || e?.code === 'EPERM') status = 403;
+  else if (e?.code === 'EEXIST') status = 409;
+  const payload: Record<string, unknown> = { error: e?.message || String(err) };
+  if (typeof e?.bytesReceived === 'number') payload.bytesReceived = e.bytesReceived;
+  return reply.code(status).send(payload);
 }
 
 function getClientIp(req: FastifyRequest): string {
@@ -44,6 +63,7 @@ export async function createTailDeckHubServer(options: {
 } = {}): Promise<TailDeckHubContext> {
   const configManager = new HubConfigManager(options.configPath);
   const discovery = new HubNodeDiscovery(configManager);
+  const files = new HubFileService(configManager, discovery);
 
   const app = Fastify({ logger: false, bodyLimit: 15 * 1024 * 1024 });
 
@@ -89,7 +109,7 @@ export async function createTailDeckHubServer(options: {
     return {
       ok: true,
       mode: 'hub',
-      version: '0.3.0',
+      version: '0.4.0',
       hostname: os.hostname(),
       publicUrl: cfg.publicUrl,
     };
@@ -349,6 +369,188 @@ export async function createTailDeckHubServer(options: {
     }
   });
 
+  // --- v0.4 LAN File Browser & Cross-Machine Transfer Center ---
+  app.get('/hub/api/files/nodes', { preHandler: requireHubAuth }, async () => ({
+    nodes: await files.listNodes(),
+  }));
+
+  app.get('/hub/api/files/list', { preHandler: requireHubAuth }, async (req, reply) => {
+    const { nodeId, path: dirPath } = (req.query || {}) as { nodeId?: string; path?: string };
+    if (!nodeId) return reply.code(400).send({ error: '缺少 nodeId 参数' });
+    try {
+      return await files.listDir(nodeId, dirPath);
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.get('/hub/api/files/preview', { preHandler: requireHubAuth }, async (req, reply) => {
+    const { nodeId, path: filePath } = (req.query || {}) as { nodeId?: string; path?: string };
+    if (!nodeId || !filePath) return reply.code(400).send({ error: '缺少 nodeId 或 path 参数' });
+    try {
+      return await files.previewFile(nodeId, filePath);
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.get('/hub/api/files/download', { preHandler: requireHubAuth }, async (req, reply) => {
+    const { nodeId, path: filePath, inline } = (req.query || {}) as {
+      nodeId?: string;
+      path?: string;
+      inline?: string;
+    };
+    if (!nodeId || !filePath) return reply.code(400).send({ error: '缺少 nodeId 或 path 参数' });
+    try {
+      const dl = await files.openDownload(nodeId, filePath);
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        dl.cleanup();
+      };
+      req.raw.once('close', cleanup);
+      dl.stream.once('close', cleanup);
+      dl.stream.once('error', cleanup);
+      reply.header('Content-Type', dl.mimeType);
+      reply.header('Content-Disposition', hubContentDisposition(dl.fileName, inline === '1' || inline === 'true'));
+      reply.header('Cache-Control', 'no-store');
+      if (typeof dl.size === 'number' && !dl.isDir) {
+        reply.header('Content-Length', String(dl.size));
+      }
+      return reply.send(dl.stream);
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.post('/hub/api/files/mkdir', { preHandler: requireHubAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { nodeId?: string; parentPath?: string; name?: string };
+    if (!body.nodeId || !body.parentPath || !body.name) {
+      return reply.code(400).send({ error: '缺少 nodeId、parentPath 或 name 参数' });
+    }
+    try {
+      return await files.mkdir(body.nodeId, body.parentPath, body.name);
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.post('/hub/api/files/rename', { preHandler: requireHubAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { nodeId?: string; path?: string; newName?: string };
+    if (!body.nodeId || !body.path || !body.newName) {
+      return reply.code(400).send({ error: '缺少 nodeId、path 或 newName 参数' });
+    }
+    try {
+      return await files.rename(body.nodeId, body.path, body.newName);
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.post('/hub/api/files/delete', { preHandler: requireHubAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { nodeId?: string; paths?: string[] };
+    if (!body.nodeId || !Array.isArray(body.paths) || body.paths.length === 0) {
+      return reply.code(400).send({ error: '缺少 nodeId 或 paths 参数' });
+    }
+    try {
+      return await files.remove(body.nodeId, body.paths);
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.post('/hub/api/files/upload/init', { preHandler: requireHubAuth }, async (req, reply) => {
+    const body = (req.body || {}) as {
+      nodeId?: string;
+      destDir?: string;
+      fileName?: string;
+      totalSize?: number;
+      overwrite?: boolean;
+    };
+    if (!body.nodeId || !body.destDir || !body.fileName || typeof body.totalSize !== 'number') {
+      return reply.code(400).send({ error: '缺少上传初始化必要参数' });
+    }
+    try {
+      return await files.initUpload({
+        nodeId: body.nodeId,
+        destDir: body.destDir,
+        fileName: body.fileName,
+        totalSize: body.totalSize,
+        overwrite: Boolean(body.overwrite),
+      });
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.put('/hub/api/files/upload/:uploadId/chunk', { preHandler: requireHubAuth }, async (req, reply) => {
+    const { uploadId } = req.params as { uploadId: string };
+    const { offset } = (req.query || {}) as { offset?: string };
+    const parsedOffset = Number(offset);
+    if (!Number.isSafeInteger(parsedOffset) || parsedOffset < 0) {
+      return reply.code(400).send({ error: '非法的分片 offset 参数' });
+    }
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    try {
+      return await files.writeUploadChunk(uploadId, parsedOffset, buf);
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.post('/hub/api/files/upload/:uploadId/complete', { preHandler: requireHubAuth }, async (req, reply) => {
+    const { uploadId } = req.params as { uploadId: string };
+    try {
+      return await files.completeUpload(uploadId);
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.delete('/hub/api/files/upload/:uploadId', { preHandler: requireHubAuth }, async (req, reply) => {
+    const { uploadId } = req.params as { uploadId: string };
+    try {
+      return await files.abortUpload(uploadId);
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.get('/hub/api/files/transfers', { preHandler: requireHubAuth }, async () => ({
+    jobs: files.listTransfers(),
+  }));
+
+  app.post('/hub/api/files/transfer', { preHandler: requireHubAuth }, async (req, reply) => {
+    const body = (req.body || {}) as {
+      sourceNodeId?: string;
+      sourcePath?: string;
+      destNodeId?: string;
+      destPath?: string;
+      overwrite?: boolean;
+    };
+    if (!body.sourceNodeId || !body.sourcePath || !body.destNodeId || !body.destPath) {
+      return reply.code(400).send({ error: '缺少源或目标路径参数' });
+    }
+    try {
+      const job = await files.startTransfer({
+        sourceNodeId: body.sourceNodeId,
+        sourcePath: body.sourcePath,
+        destNodeId: body.destNodeId,
+        destPath: body.destPath,
+        overwrite: Boolean(body.overwrite),
+      });
+      return { job };
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.post('/hub/api/files/transfers/:jobId/abort', { preHandler: requireHubAuth }, async (req) => {
+    const { jobId } = req.params as { jobId: string };
+    return { aborted: files.abortTransfer(jobId) };
+  });
+
   // Direct interactive SSH / local shell PTY WebSocket for ANY online machine
   app.get('/hub/ws/ssh', { websocket: true }, async (socket, req) => {
     const ws = socket as unknown as WebSocket;
@@ -459,7 +661,9 @@ export async function createTailDeckHubServer(options: {
     app,
     configManager,
     discovery,
+    files,
     close: async () => {
+      await files.close().catch(() => {});
       await app.close();
     },
   };

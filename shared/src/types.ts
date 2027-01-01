@@ -592,6 +592,80 @@ export interface SearchHit {
   createdAt: string;
 }
 
+export type FileEntryKind = 'file' | 'dir' | 'symlink' | 'other';
+
+export interface FileBrowserNode {
+  id: string;
+  label: string;
+  os: string;
+  kind: 'local' | 'ssh' | 'workstation';
+  online: boolean;
+  defaultPath: string;
+  quickPaths?: Array<{ label: string; path: string }>;
+}
+
+export interface FileBrowserEntry {
+  name: string;
+  path: string;
+  kind: FileEntryKind;
+  size: number;
+  mtimeMs: number;
+  mode?: string;
+  isHidden: boolean;
+  symlinkTarget?: string;
+}
+
+export interface FileListResult {
+  nodeId: string;
+  path: string;
+  parentPath: string | null;
+  homePath: string;
+  roots?: string[];
+  entries: FileBrowserEntry[];
+}
+
+export interface FilePreviewResult {
+  nodeId: string;
+  path: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  previewKind: 'text' | 'image' | 'binary';
+  content?: string;
+  truncated?: boolean;
+}
+
+export type FileTransferStatus = 'queued' | 'running' | 'done' | 'failed' | 'aborted';
+
+export interface FileTransferJob {
+  id: string;
+  kind: 'copy' | 'upload' | 'download';
+  sourceNodeId: string;
+  sourcePath: string;
+  destNodeId: string;
+  destPath: string;
+  fileName: string;
+  isDir: boolean;
+  status: FileTransferStatus;
+  bytesTransferred: number;
+  totalBytes: number;
+  speedBps: number;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  error?: string;
+}
+
+export interface ChunkedUploadInitResult {
+  uploadId: string;
+  nodeId: string;
+  destDir: string;
+  fileName: string;
+  finalPath: string;
+  chunkSize: number;
+  totalSize: number;
+}
+
 export type WsServerEvent =
   | { type: 'hello'; workstationId: string; tailscaleUrl: string | null }
   | { type: 'message_added'; threadId: string; message: MessageRecord }
@@ -610,4 +684,5 @@ export type WsServerEvent =
   | { type: 'checkpoint_created'; checkpoint: CheckpointRecord }
   | { type: 'detected_port'; threadId: string; hostId: string; port: number }
   | { type: 'queue_updated'; threadId: string; items: QueuedPromptItem[] }
+  | { type: 'file_transfer_updated'; job: FileTransferJob }
   | { type: 'notification'; title: string; body: string; threadId?: string; level: 'info' | 'success' | 'warn' | 'error' };

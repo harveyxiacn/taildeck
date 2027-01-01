@@ -18,6 +18,7 @@ import {
   Download,
   FileCode2,
   FolderGit2,
+  FolderOpen,
   GitBranch,
   HardDrive,
   Image as ImageIcon,
@@ -49,6 +50,7 @@ import {
 import type {
   AgentEngine,
   AgentRoleConfig,
+  FileTransferJob,
   HostMetrics,
   HubNodeInfo,
   LocalRunInfo,
@@ -96,6 +98,9 @@ const MissionControlModal = lazy(() =>
 );
 const ThemeStudioModal = lazy(() =>
   import('./components/ThemeStudioModal').then((m) => ({ default: m.ThemeStudioModal }))
+);
+const FileTransferModal = lazy(() =>
+  import('./components/FileTransferModal').then((m) => ({ default: m.FileTransferModal }))
 );
 
 interface Toast {
@@ -363,6 +368,8 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
   const [missionOpen, setMissionOpen] = useState(false);
   const [missionTab, setMissionTab] = useState<'pipelines' | 'memory'>('pipelines');
   const [themeOpen, setThemeOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [liveTransferJob, setLiveTransferJob] = useState<FileTransferJob | null>(null);
   const [activityOpen, setActivityOpen] = useState(false);
   const [queuesByThread, setQueuesByThread] = useState<Record<string, QueuedPromptItem[]>>({});
   const [themePref, setThemePref] = useState<ThemePreference>(() => loadSavedThemePref());
@@ -623,6 +630,8 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
               }
               return next;
             });
+          } else if (event.type === 'file_transfer_updated') {
+            setLiveTransferJob(event.job);
           } else if (event.type === 'notification') {
             toast(`${event.title}: ${event.body}`, event.level === 'error' ? 'error' : 'success');
             if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
@@ -1177,6 +1186,12 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
         run: () => setRightCollapsed((v) => !v),
       },
       {
+        id: 'open-files',
+        label: 'Tailscale 局域网文件浏览与跨机器传输中心',
+        category: '文件传输',
+        run: () => setFilesOpen(true),
+      },
+      {
         id: 'open-agent-hub',
         label: '扫描与安装主流 Agent / Harness 与升级检查',
         category: 'Agent 中心',
@@ -1612,6 +1627,15 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
               )}
             </div>
           )}
+
+          <button
+            onClick={() => setFilesOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
+            title="浏览并跨机器传输 Tailscale 局域网上的文件与目录"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+            <span className="hidden lg:inline">文件中心</span>
+          </button>
 
           <button
             onClick={() => {
@@ -2927,6 +2951,18 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
             onClose={() => setThemeOpen(false)}
             pref={themePref}
             onChange={handleThemeChange}
+          />
+        )}
+
+        {filesOpen && (
+          <FileTransferModal
+            open={filesOpen}
+            onClose={() => setFilesOpen(false)}
+            scope="workstation"
+            initialLeftNodeId="local"
+            initialRightNodeId={selectedHostId || boot.config.hosts[0]?.id}
+            liveTransferJob={liveTransferJob}
+            onToast={toast}
           />
         )}
       </Suspense>
