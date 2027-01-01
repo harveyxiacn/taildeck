@@ -32,6 +32,40 @@ if [ ! -d "$SCRIPT_DIR/android" ]; then
 fi
 npx cap sync android
 
+# Apply tracked native Android OTA plugin, Watchdog MainActivity, install permission & version sync
+NATIVE_SRC_DIR="$SCRIPT_DIR/native-android"
+ANDROID_JAVA_DIR="$SCRIPT_DIR/android/app/src/main/java/dev/taildeck/mobile"
+if [ -d "$NATIVE_SRC_DIR" ]; then
+  mkdir -p "$ANDROID_JAVA_DIR"
+  cp "$NATIVE_SRC_DIR/TailDeckOtaPlugin.java" "$ANDROID_JAVA_DIR/TailDeckOtaPlugin.java"
+  cp "$NATIVE_SRC_DIR/MainActivity.java" "$ANDROID_JAVA_DIR/MainActivity.java"
+fi
+
+node -e '
+  const fs = require("node:fs");
+  const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  const manifestPath = process.argv[2];
+  let manifest = fs.readFileSync(manifestPath, "utf8");
+  const perm = "android.permission.REQUEST_INSTALL_PACKAGES";
+  if (!manifest.includes(perm)) {
+    manifest = manifest.replace(
+      /<uses-permission android:name="android\.permission\.INTERNET"\s*\/>/,
+      `$&
+    <uses-permission android:name="${perm}" />`
+    );
+    fs.writeFileSync(manifestPath, manifest);
+  }
+  const gradlePath = process.argv[3];
+  let gradle = fs.readFileSync(gradlePath, "utf8");
+  if (pkg.androidVersionCode) {
+    gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${pkg.androidVersionCode}`);
+  }
+  if (pkg.version) {
+    gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${pkg.version}"`);
+  }
+  fs.writeFileSync(gradlePath, gradle);
+' "$SCRIPT_DIR/package.json" "$SCRIPT_DIR/android/app/src/main/AndroidManifest.xml" "$SCRIPT_DIR/android/app/build.gradle"
+
 printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$SCRIPT_DIR/android/local.properties"
 
 KEYSTORE="${TAILDECK_APK_KEYSTORE:-$SCRIPT_DIR/keystore.jks}"

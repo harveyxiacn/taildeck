@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 
 import {
   Activity,
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   ChevronRight,
   Cloud,
@@ -37,6 +38,7 @@ import type {
 import App from '../App';
 import {
   clearConnectionProfile,
+  createOtaClient,
   DEFAULT_HUB_URL,
   getConnectionProfile,
   hubApi,
@@ -50,6 +52,7 @@ import {
   type SavedServerProfile,
   UnauthorizedError,
 } from '../api';
+import { getNativeAppInfo, notifyNativeOtaReady } from '../lib/ota';
 import { applyThemeToDocument, loadSavedThemePref, saveThemePref } from '../lib/themes';
 
 const HubDirectTerminal = lazy(() =>
@@ -60,6 +63,9 @@ const ThemeStudioModal = lazy(() =>
 );
 const FileTransferModal = lazy(() =>
   import('./FileTransferModal').then((m) => ({ default: m.FileTransferModal }))
+);
+const OtaUpdateModal = lazy(() =>
+  import('./OtaUpdateModal').then((m) => ({ default: m.OtaUpdateModal }))
 );
 
 type ShellBootState = 'probing' | 'direct-app' | 'hub-login' | 'hub-dashboard' | 'hub-node-app';
@@ -305,9 +311,11 @@ export const HubShell: React.FC = () => {
   const [generatedPair, setGeneratedPair] = useState<HubPairingCode | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Theme studio & File Center
+  // Theme studio, File Center & OTA Update Center
   const [themeOpen, setThemeOpen] = useState(false);
   const [fileBrowserTarget, setFileBrowserTarget] = useState<{ leftNodeId?: string } | null>(null);
+  const [otaOpen, setOtaOpen] = useState(false);
+  const [otaUpdateVersion, setOtaUpdateVersion] = useState<string | null>(null);
   const [themePref, setThemePref] = useState<ThemePreference>(() => loadSavedThemePref());
 
   const copyText = (id: string, text: string) => {
@@ -409,9 +417,33 @@ export const HubShell: React.FC = () => {
     };
   }, [isNative]);
 
+  // Confirm healthy WebView boot for Android OTA Watchdog
+  useEffect(() => {
+    void notifyNativeOtaReady();
+  }, []);
+
   useEffect(() => {
     if (state === 'hub-dashboard') {
       void loadNodes(false);
+      let cancelled = false;
+      void (async () => {
+        try {
+          const nativeInfo = await getNativeAppInfo();
+          const res = await createOtaClient('hub').check({
+            force: false,
+            currentVersion: nativeInfo?.versionName || __TAILDECK_VERSION__,
+            currentVersionCode: nativeInfo?.versionCode,
+          });
+          if (!cancelled) {
+            setOtaUpdateVersion(res.updateAvailable ? res.latestVersion : null);
+          }
+        } catch {
+          // Silent non-blocking update check
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
     }
   }, [state, loadNodes]);
 
@@ -420,6 +452,7 @@ export const HubShell: React.FC = () => {
     state === 'hub-dashboard' &&
     !terminalTarget &&
     !fileBrowserTarget &&
+    !otaOpen &&
     !editingNode &&
     !addNodeOpen &&
     !devicesOpen &&
@@ -464,6 +497,8 @@ export const HubShell: React.FC = () => {
         setTerminalTarget(null);
       } else if (fileBrowserTarget) {
         setFileBrowserTarget(null);
+      } else if (otaOpen) {
+        setOtaOpen(false);
       } else if (editingNode) {
         setEditingNode(null);
       } else if (addNodeOpen) {
@@ -488,7 +523,7 @@ export const HubShell: React.FC = () => {
     return () => {
       handle?.remove();
     };
-  }, [isNative, terminalTarget, fileBrowserTarget, editingNode, addNodeOpen, devicesOpen, themeOpen, state]);
+  }, [isNative, terminalTarget, fileBrowserTarget, otaOpen, editingNode, addNodeOpen, devicesOpen, themeOpen, state]);
 
   const handlePairCodeChange = (raw: string) => {
     if (/^(taildeck:\/\/pair|https?:\/\/)/i.test(raw.trim())) {
@@ -973,6 +1008,20 @@ export const HubShell: React.FC = () => {
             >
               <FolderOpen className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">文件中心</span>
+            </button>
+            <button
+              onClick={() => setOtaOpen(true)}
+              className="relative inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+              title={otaUpdateVersion ? `发现新版本 v${otaUpdateVersion}，点击更新` : '检查更新与 OTA 升级'}
+            >
+              <ArrowUpCircle className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">升级</span>
+              {otaUpdateVersion && (
+                <span className="absolute -right-1 -top-1 flex h-2.5 w-2.5">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0c111b]" />
+                </span>
+              )}
             </button>
             <button
               onClick={() => setAddNodeOpen(true)}
@@ -1647,6 +1696,14 @@ export const HubShell: React.FC = () => {
             onClose={() => setFileBrowserTarget(null)}
             scope="hub"
             initialLeftNodeId={fileBrowserTarget.leftNodeId}
+          />
+        )}
+        {otaOpen && (
+          <OtaUpdateModal
+            open={otaOpen}
+            onClose={() => setOtaOpen(false)}
+            scope="hub"
+            currentVersion={__TAILDECK_VERSION__}
           />
         )}
       </Suspense>

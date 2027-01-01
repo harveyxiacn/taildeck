@@ -503,6 +503,71 @@ export interface TailDeckHubClientConfig {
   nodeId?: string;
 }
 
+export interface OtaConfig {
+  autoCheck?: boolean;
+  githubRepo?: string;
+  customManifestUrl?: string;
+}
+
+export type OtaAssetPlatform = 'android-apk' | 'web-bundle' | 'macos' | 'windows' | 'linux';
+
+export interface OtaAssetInfo {
+  name: string;
+  url: string;
+  size: number;
+  sha256: string;
+  platform: OtaAssetPlatform;
+  versionCode?: number;
+}
+
+export interface OtaReleaseManifest {
+  version: string;
+  versionCode?: number;
+  tag: string;
+  publishedAt: string;
+  notes: string;
+  source: 'hub' | 'github' | 'custom';
+  assets: OtaAssetInfo[];
+}
+
+export interface OtaCheckResult {
+  currentVersion: string;
+  currentVersionCode?: number;
+  latestVersion: string;
+  latestVersionCode?: number;
+  updateAvailable: boolean;
+  manifest?: OtaReleaseManifest;
+  sourceUrl: string;
+  checkedAt: string;
+  canSelfUpdate?: boolean;
+  rollbackAvailable?: boolean;
+  rollbackRef?: string;
+  error?: string;
+}
+
+export type OtaApplyState =
+  | 'idle'
+  | 'checking'
+  | 'backing_up'
+  | 'updating'
+  | 'building'
+  | 'restarting'
+  | 'done'
+  | 'rolled_back'
+  | 'failed';
+
+export interface OtaApplyStatus {
+  state: OtaApplyState;
+  fromVersion: string;
+  targetVersion?: string;
+  backupRef?: string;
+  startedAt?: string;
+  updatedAt?: string;
+  finishedAt?: string;
+  logs: string[];
+  error?: string;
+}
+
 export interface TailDeckConfig {
   port: number;
   bindTailscale: boolean;
@@ -517,6 +582,7 @@ export interface TailDeckConfig {
   dailyBudgetUsd?: number;
   theme?: ThemePreference;
   hub?: TailDeckHubClientConfig;
+  ota?: OtaConfig;
 }
 
 export interface HubNodeInfo {

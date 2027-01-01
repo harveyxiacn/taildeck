@@ -43,6 +43,17 @@ import {
 } from './platform/env.js';
 import { GitNativeSyncManager } from './sync/gitNative.js';
 import { MutagenManager } from './sync/mutagen.js';
+import { WorkstationUpdater } from './updates/updater.js';
+
+function readServerVersion(): string {
+  try {
+    const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    return parsed.version || '0.5.0';
+  } catch {
+    return '0.5.0';
+  }
+}
 
 function parseCookieHeader(header: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
@@ -66,6 +77,7 @@ export interface TailDeckAppContext {
   runner: LocalRunner;
   dispatcher: AgentDispatcher;
   fileService: WorkstationFileService;
+  updater: WorkstationUpdater;
   close: () => Promise<void>;
 }
 
@@ -84,7 +96,12 @@ export async function createTailDeckServer(options: {
   configPath?: string;
   dbPath?: string;
   webDistDir?: string;
+  repoRoot?: string;
+  backupFilePath?: string;
+  fetchImpl?: typeof fetch;
 } = {}): Promise<TailDeckAppContext> {
+  const serverVersion = readServerVersion();
+  const repoRoot = options.repoRoot || path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
   const configManager = new ConfigManager(options.configPath);
   const store = new TailDeckStore(options.dbPath);
   store.seedDefaultRoles(configManager.get().hosts[0]?.id || 'dev-vps');
@@ -148,6 +165,14 @@ export async function createTailDeckServer(options: {
   const dispatcher = new AgentDispatcher(configManager, store, mutagen, git, gitNative, broadcast);
   const pipelineRunner = new PipelineRunner(configManager, store, dispatcher, broadcast);
   const fileService = new WorkstationFileService(configManager, broadcast);
+  const updater = new WorkstationUpdater({
+    configManager,
+    repoRoot,
+    currentVersion: serverVersion,
+    getActiveTaskCount: () => dispatcher.getActiveTasks().length,
+    backupFilePath: options.backupFilePath,
+    fetchImpl: options.fetchImpl,
+  });
 
   const app = Fastify({ logger: false, bodyLimit: 15 * 1024 * 1024 });
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
@@ -250,6 +275,7 @@ export async function createTailDeckServer(options: {
 
   app.get('/api/health', async () => ({
     ok: true,
+    version: serverVersion,
     workstationId: configManager.get().workstationId,
     platform: process.platform,
   }));
@@ -286,6 +312,7 @@ export async function createTailDeckServer(options: {
     const threads = store.listThreads().map((t) => ({ ...t, running: dispatcher.isRunning(t.id) }));
     const tsIp = detectTailscaleIpv4();
     return {
+      version: serverVersion,
       platform: buildPlatformInfo(configManager.getPath(), store.getPath(), cfg.workstationId),
       config: cfg,
       tailscaleUrl: tsIp ? `http://${tsIp}:${cfg.port}/?token=${cfg.accessToken}` : null,
@@ -1580,6 +1607,61 @@ export async function createTailDeckServer(options: {
     return { aborted: fileService.abortTransfer(jobId) };
   });
 
+  // OTA Update Center routes (Desktop / Workstation self-update + Hub asset proxy)
+  app.get('/api/updates/check', { preHandler: requireAuth }, async (req) => {
+    const q = (req.query || {}) as { force?: string; currentVersion?: string; currentVersionCode?: string };
+    const code = q.currentVersionCode ? Number(q.currentVersionCode) : undefined;
+    return updater.checkForUpdate({
+      force: q.force === '1' || q.force === 'true',
+      currentVersion: q.currentVersion || undefined,
+      currentVersionCode: Number.isFinite(code) ? code : undefined,
+    });
+  });
+
+  app.get('/api/updates/status', { preHandler: requireAuth }, async () => ({
+    status: updater.getStatus(),
+  }));
+
+  app.post('/api/updates/apply', { preHandler: requireAuth }, async (req, reply) => {
+    const body = (req.body || {}) as { targetTag?: string; force?: boolean };
+    try {
+      const status = await updater.applyUpdate({
+        targetTag: typeof body.targetTag === 'string' && body.targetTag.trim() ? body.targetTag.trim() : undefined,
+        force: Boolean(body.force),
+      });
+      return { status };
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.post('/api/updates/rollback', { preHandler: requireAuth }, async (_req, reply) => {
+    try {
+      const status = await updater.rollbackToBackup();
+      return { status };
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
+  app.get('/api/updates/assets/:fileName', { preHandler: requireAuth }, async (req, reply) => {
+    const { fileName } = req.params as { fileName: string };
+    try {
+      const upstream = await updater.fetchHubAsset(fileName);
+      const ct = upstream.headers.get('content-type') || 'application/octet-stream';
+      const cl = upstream.headers.get('content-length');
+      const sha = upstream.headers.get('x-content-sha256');
+      reply.header('Content-Type', ct);
+      reply.header('Content-Disposition', buildContentDisposition(fileName, false));
+      if (cl) reply.header('Content-Length', cl);
+      if (sha) reply.header('X-Content-SHA256', sha);
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      return reply.send(buf);
+    } catch (err) {
+      return sendFileServiceError(reply, err);
+    }
+  });
+
   // Main live WebSocket event bus
   app.get('/ws', { websocket: true }, (socket, req) => {
     const ws = socket as unknown as WsSocket;
@@ -1676,6 +1758,7 @@ export async function createTailDeckServer(options: {
     runner,
     dispatcher,
     fileService,
+    updater,
     close: async () => {
       portForwards.stopAll();
       await fileService.close().catch(() => {});

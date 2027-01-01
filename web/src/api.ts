@@ -22,6 +22,10 @@ import type {
   LocalRunInfo,
   MachineToolScanResult,
   MessageRecord,
+  OtaApplyStatus,
+  OtaCheckResult,
+  OtaConfig,
+  OtaReleaseManifest,
   PendingApproval,
   PermissionPolicy,
   PipelineRunRecord,
@@ -46,6 +50,7 @@ import type {
 } from '@taildeck/shared';
 
 export interface BootstrapPayload {
+  version?: string;
   platform: PlatformInfo;
   config: TailDeckConfig;
   tailscaleUrl: string | null;
@@ -1052,3 +1057,68 @@ export function createFileClient(scope: FileApiScope): FileClient {
       }),
   };
 }
+
+export interface OtaClient {
+  check: (opts?: { force?: boolean; currentVersion?: string; currentVersionCode?: number }) => Promise<OtaCheckResult>;
+  getStatus?: () => Promise<{ status: OtaApplyStatus }>;
+  apply?: (opts?: { targetTag?: string; force?: boolean }) => Promise<{ status: OtaApplyStatus }>;
+  rollback?: () => Promise<{ status: OtaApplyStatus }>;
+  updateSettings?: (ota: OtaConfig) => Promise<{ config: TailDeckConfig }>;
+  resolveAssetDownloadUrl: (assetUrl: string) => string;
+  getAuthToken: () => string;
+}
+
+export function createOtaClient(scope: FileApiScope): OtaClient {
+  const resolveAssetDownloadUrl = (assetUrl: string): string => {
+    if (/^https?:\/\//i.test(assetUrl)) return assetUrl;
+    const base = scope === 'hub' ? getActiveBaseUrl() : '';
+    const full = assetUrl.startsWith('/') ? `${base}${assetUrl}` : `${base}/${assetUrl}`;
+    const token = getSavedToken();
+    if (!token) return full;
+    const sep = full.includes('?') ? '&' : '?';
+    return `${full}${sep}token=${encodeURIComponent(token)}`;
+  };
+
+  if (scope === 'hub') {
+    const base = () => getActiveBaseUrl();
+    return {
+      check: async (opts = {}) => {
+        const qs = new URLSearchParams();
+        if (opts.force) qs.set('force', '1');
+        if (opts.currentVersion) qs.set('currentVersion', opts.currentVersion);
+        if (typeof opts.currentVersionCode === 'number') qs.set('currentVersionCode', String(opts.currentVersionCode));
+        const suffix = qs.toString() ? `?${qs.toString()}` : '';
+        return rawRequest<OtaCheckResult>(`${base()}/hub/api/updates/latest${suffix}`, getSavedToken());
+      },
+      resolveAssetDownloadUrl,
+      getAuthToken: () => getSavedToken(),
+    };
+  }
+
+  return {
+    check: (opts = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.force) qs.set('force', '1');
+      if (opts.currentVersion) qs.set('currentVersion', opts.currentVersion);
+      if (typeof opts.currentVersionCode === 'number') qs.set('currentVersionCode', String(opts.currentVersionCode));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return request<OtaCheckResult>(`/api/updates/check${suffix}`);
+    },
+    getStatus: () => request<{ status: OtaApplyStatus }>('/api/updates/status'),
+    apply: (opts = {}) =>
+      request<{ status: OtaApplyStatus }>('/api/updates/apply', {
+        method: 'POST',
+        body: JSON.stringify(opts),
+      }),
+    rollback: () =>
+      request<{ status: OtaApplyStatus }>('/api/updates/rollback', {
+        method: 'POST',
+        body: '{}',
+      }),
+    updateSettings: (ota) => api.updateConfig({ ota }),
+    resolveAssetDownloadUrl,
+    getAuthToken: () => getSavedToken(),
+  };
+}
+
+export type { OtaReleaseManifest };

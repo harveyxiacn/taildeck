@@ -1,6 +1,7 @@
 {
   "name": "taildeck-mobile",
-  "version": "0.4.0",
+  "version": "0.5.0",
+  "androidVersionCode": 4,
   "private": true,
   "description": "TailDeck Android APK client powered by Capacitor",
   "scripts": {

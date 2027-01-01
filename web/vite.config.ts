@@ -1,9 +1,15 @@
+import fs from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+const webPkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version?: string };
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  define: {
+    __TAILDECK_VERSION__: JSON.stringify(webPkg.version || '0.5.0'),
+  },
   server: {
     port: 5173,
     proxy: {

@@ -156,6 +156,20 @@ export class ConfigManager {
                 nodeId: typeof parsed.hub.nodeId === 'string' ? parsed.hub.nodeId.trim() || undefined : undefined,
               }
             : undefined,
+        ota:
+          parsed.ota && typeof parsed.ota === 'object'
+            ? {
+                autoCheck: parsed.ota.autoCheck !== false,
+                githubRepo:
+                  typeof parsed.ota.githubRepo === 'string' && parsed.ota.githubRepo.trim()
+                    ? parsed.ota.githubRepo.trim()
+                    : undefined,
+                customManifestUrl:
+                  typeof parsed.ota.customManifestUrl === 'string' && parsed.ota.customManifestUrl.trim()
+                    ? parsed.ota.customManifestUrl.trim()
+                    : undefined,
+              }
+            : undefined,
       };
       return merged;
     } catch {
@@ -183,10 +197,25 @@ export class ConfigManager {
           ? Math.round(raw * 100) / 100
           : undefined;
     }
+    let nextOta = this.config.ota;
+    if ('ota' in patch) {
+      if (!patch.ota) {
+        nextOta = undefined;
+      } else {
+        const gh = typeof patch.ota.githubRepo === 'string' ? patch.ota.githubRepo.trim() : '';
+        const customUrl = typeof patch.ota.customManifestUrl === 'string' ? patch.ota.customManifestUrl.trim() : '';
+        nextOta = {
+          autoCheck: patch.ota.autoCheck !== false,
+          ...(gh ? { githubRepo: gh } : {}),
+          ...(customUrl ? { customManifestUrl: customUrl } : {}),
+        };
+      }
+    }
     const next: TailDeckConfig = {
       ...this.config,
       ...patch,
       dailyBudgetUsd: nextDailyBudget,
+      ota: nextOta,
       workspaceRoots: patch.workspaceRoots
         ? Array.from(new Set(patch.workspaceRoots.map((r) => path.resolve(expandHome(r.trim()))).filter(Boolean)))
         : this.config.workspaceRoots,

@@ -44,6 +44,12 @@ import {
 import { createTailDeckServer } from './server.js';
 import { GitNativeSyncManager } from './sync/gitNative.js';
 import {
+  compareSemver,
+  computeFileSha256,
+  parseGitHubReleaseToManifest,
+  verifyFileSha256,
+} from './updates/updater.js';
+import {
   DEFAULT_IGNORES,
   computeIgnoresHash,
   loadProjectIgnores,
@@ -2824,6 +2830,176 @@ describe('v0.4 LAN File Browser & Cross-Machine Transfer Center', () => {
       });
       assert.equal(okDel.statusCode, 200);
       assert.equal(fs.existsSync(renamedPath), false);
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('TailDeck v0.5 OTA Upgrade Center', () => {
+  it('compares semver accurately, computes/verifies SHA-256, and parses GitHub release manifests', async () => {
+    assert.equal(compareSemver('0.5.0', '0.4.0'), 1);
+    assert.equal(compareSemver('v0.5.0', '0.5.0'), 0);
+    assert.equal(compareSemver('0.5.0-rc.1', '0.5.0'), -1);
+    assert.equal(compareSemver('0.5.0-rc.2', '0.5.0-rc.1'), 1);
+    assert.equal(compareSemver('1.0.0', '0.9.9'), 1);
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'taildeck-ota-sha-'));
+    try {
+      const sample = path.join(tmp, 'sample.bin');
+      const data = Buffer.from('TailDeck OTA SHA256 verification payload');
+      fs.writeFileSync(sample, data);
+      const expected = crypto.createHash('sha256').update(data).digest('hex');
+      assert.equal(await computeFileSha256(sample), expected);
+      assert.equal(await verifyFileSha256(sample, expected), true);
+      assert.equal(await verifyFileSha256(sample, '0'.repeat(64)), false);
+      assert.equal(await verifyFileSha256(sample, 'not-a-sha'), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+
+    const manifest = parseGitHubReleaseToManifest({
+      tag_name: 'v0.5.0',
+      published_at: '2027-01-01T15:00:00Z',
+      body: 'OTA upgrade support\nversionCode: 4',
+      assets: [
+        {
+          name: 'TailDeck-v0.5.0-release.apk',
+          size: 3400000,
+          browser_download_url: 'https://example.org/TailDeck-v0.5.0-release.apk',
+          digest: `sha256:${'a'.repeat(64)}`,
+        },
+        {
+          name: 'web-bundle-v0.5.0.zip',
+          size: 520000,
+          browser_download_url: 'https://example.org/web-bundle-v0.5.0.zip',
+        },
+        {
+          name: 'SHA256SUMS.txt',
+          size: 128,
+          browser_download_url: 'https://example.org/SHA256SUMS.txt',
+        },
+      ],
+    });
+    assert.equal(manifest.version, '0.5.0');
+    assert.equal(manifest.versionCode, 4);
+    assert.equal(manifest.assets.length, 2);
+    assert.equal(manifest.assets[0].platform, 'android-apk');
+    assert.equal(manifest.assets[0].sha256, 'a'.repeat(64));
+    assert.equal(manifest.assets[1].platform, 'web-bundle');
+  });
+
+  it('persists ota config, exposes /api/updates/* routes, and proxies Hub OTA assets cleanly', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'taildeck-ota-api-'));
+    const configPath = path.join(tmp, 'config.json');
+    const dbPath = path.join(tmp, 'taildeck.db');
+    const fakeApk = Buffer.from('PK\x03\x04mock-apk-bytes');
+    const fakeSha = crypto.createHash('sha256').update(fakeApk).digest('hex');
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/hub/api/updates/latest')) {
+        const authHdr = new Headers(init?.headers).get('authorization');
+        assert.equal(authHdr, 'Bearer hub-test-secret');
+        return Response.json({
+          manifest: {
+            version: '9.9.9',
+            versionCode: 99,
+            tag: 'v9.9.9',
+            publishedAt: '2027-01-01T15:00:00Z',
+            notes: 'Mock Hub release notes',
+            source: 'hub',
+            assets: [
+              {
+                name: 'TailDeck-v9.9.9-release.apk',
+                url: '/hub/api/updates/assets/TailDeck-v9.9.9-release.apk',
+                size: fakeApk.length,
+                sha256: fakeSha,
+                platform: 'android-apk',
+                versionCode: 99,
+              },
+            ],
+          },
+        });
+      }
+      if (url.endsWith('/hub/api/updates/assets/TailDeck-v9.9.9-release.apk')) {
+        return new Response(fakeApk, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/vnd.android.package-archive',
+            'Content-Length': String(fakeApk.length),
+            'X-Content-SHA256': fakeSha,
+          },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const ctx = await createTailDeckServer({
+      configPath,
+      dbPath,
+      repoRoot: tmp,
+      backupFilePath: path.join(tmp, 'ota-backup.json'),
+      fetchImpl: mockFetch,
+    });
+    const auth = { authorization: `Bearer ${ctx.configManager.get().accessToken}` };
+
+    try {
+      // 1. Unauthorized blocked
+      const unauth = await ctx.app.inject({ method: 'GET', url: '/api/updates/check' });
+      assert.equal(unauth.statusCode, 401);
+
+      // 2. Persist ota + hub config
+      const patchRes = await ctx.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: auth,
+        payload: {
+          hub: { url: 'https://hub.example.test', secret: 'hub-test-secret', autoRegister: false },
+          ota: { autoCheck: true, githubRepo: 'custom-org/taildeck' },
+        },
+      });
+      assert.equal(patchRes.statusCode, 200);
+      const reloaded = new ConfigManager(configPath);
+      assert.equal(reloaded.get().ota?.githubRepo, 'custom-org/taildeck');
+      assert.equal(reloaded.get().ota?.autoCheck, true);
+
+      // 3. Check update via connected Hub -> rewrites relative asset URL to workstation proxy path
+      const checkRes = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/updates/check?force=1&currentVersion=0.4.0&currentVersionCode=3',
+        headers: auth,
+      });
+      assert.equal(checkRes.statusCode, 200);
+      const checkBody = checkRes.json() as {
+        updateAvailable: boolean;
+        latestVersion: string;
+        canSelfUpdate: boolean;
+        manifest?: { assets: Array<{ url: string }> };
+      };
+      assert.equal(checkBody.updateAvailable, true);
+      assert.equal(checkBody.latestVersion, '9.9.9');
+      assert.equal(checkBody.canSelfUpdate, false);
+      assert.equal(checkBody.manifest?.assets[0].url, '/api/updates/assets/TailDeck-v9.9.9-release.apk');
+
+      // 4. Download proxied asset through workstation route (without exposing Hub secret to browser)
+      const assetRes = await ctx.app.inject({
+        method: 'GET',
+        url: '/api/updates/assets/TailDeck-v9.9.9-release.apk',
+        headers: auth,
+      });
+      assert.equal(assetRes.statusCode, 200);
+      assert.equal(assetRes.headers['x-content-sha256'], fakeSha);
+      assert.ok(assetRes.rawPayload.equals(fakeApk));
+
+      // 5. Status & rollback guard (no backup yet -> 404)
+      const statusRes = await ctx.app.inject({ method: 'GET', url: '/api/updates/status', headers: auth });
+      assert.equal(statusRes.statusCode, 200);
+      assert.equal((statusRes.json() as { status: { state: string } }).status.state, 'idle');
+
+      const rbRes = await ctx.app.inject({ method: 'POST', url: '/api/updates/rollback', headers: auth, payload: {} });
+      assert.equal(rbRes.statusCode, 404);
     } finally {
       await ctx.close();
       fs.rmSync(tmp, { recursive: true, force: true });

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -7,6 +8,7 @@ import test from 'node:test';
 import { parseHubAgentProcesses, parseMetricsOutput } from './discovery.js';
 import { isHubProtectedPath, validateHubSegmentName } from './files.js';
 import { createTailDeckHubServer } from './server.js';
+import { validateOtaAssetName } from './updates.js';
 
 test('TailDeck Hub: auth, pairing, device revocation, node registration & HTTP proxy', async () => {
   process.env.TAILDECK_HUB_DISABLE_TAILSCALE = '1';
@@ -280,6 +282,112 @@ test('TailDeck Hub: v0.4 File Center routes (auth, self browse, chunked upload, 
     });
     assert.equal(delRes.statusCode, 200);
     assert.equal(fs.existsSync(finalPath), false);
+  } finally {
+    await ctx.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    delete process.env.TAILDECK_HUB_DISABLE_TAILSCALE;
+  }
+});
+
+test('TailDeck Hub: v0.5 OTA publish (admin-only), latest manifest check, and SHA-256 asset streaming', async () => {
+  process.env.TAILDECK_HUB_DISABLE_TAILSCALE = '1';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taildeck-hub-ota-'));
+  const configPath = path.join(tmpDir, 'hub.json');
+  const releasesDir = path.join(tmpDir, 'releases');
+
+  assert.throws(() => validateOtaAssetName('../evil.apk'));
+  assert.throws(() => validateOtaAssetName('.hidden'));
+  assert.equal(validateOtaAssetName('TailDeck-v0.5.0-release.apk'), 'TailDeck-v0.5.0-release.apk');
+
+  const offlineFetch: typeof fetch = async () => {
+    throw new Error('offline');
+  };
+
+  const ctx = await createTailDeckHubServer({ configPath, releasesDir, fetchImpl: offlineFetch });
+  const adminSecret = ctx.configManager.get().adminSecret;
+  const adminAuth = { authorization: `Bearer ${adminSecret}` };
+  const deviceToken = ctx.configManager.issueDeviceToken('Pixel Phone', 'android-apk').token;
+  const deviceAuth = { authorization: `Bearer ${deviceToken}` };
+
+  try {
+    const apkBytes = Buffer.from('PK\x03\x04mock-universal-apk-v0.5.0-content');
+    const apkSha = crypto.createHash('sha256').update(apkBytes).digest('hex');
+    const bundleBytes = Buffer.from('PK\x03\x04mock-web-bundle-v0.5.0');
+    const bundleSha = crypto.createHash('sha256').update(bundleBytes).digest('hex');
+
+    // 1. Device token is forbidden from publishing (403)
+    const forbidRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/hub/api/updates/publish?fileName=TailDeck-v0.5.0-release.apk&version=0.5.0&platform=android-apk&versionCode=4',
+      headers: { ...deviceAuth, 'content-type': 'application/octet-stream' },
+      payload: apkBytes,
+    });
+    assert.equal(forbidRes.statusCode, 403);
+
+    // 2. Admin publishes APK + Web Bundle
+    const notesB64 = Buffer.from('TailDeck v0.5.0\n- Desktop & Mobile OTA\n- Watchdog Rollback', 'utf8').toString('base64');
+    const pubApk = await ctx.app.inject({
+      method: 'POST',
+      url: '/hub/api/updates/publish?fileName=TailDeck-v0.5.0-release.apk&version=0.5.0&platform=android-apk&versionCode=4',
+      headers: { ...adminAuth, 'content-type': 'application/octet-stream', 'x-ota-notes-base64': notesB64 },
+      payload: apkBytes,
+    });
+    assert.equal(pubApk.statusCode, 200);
+    assert.equal((pubApk.json() as { asset: { sha256: string } }).asset.sha256, apkSha);
+
+    const pubBundle = await ctx.app.inject({
+      method: 'POST',
+      url: '/hub/api/updates/publish?fileName=web-bundle-v0.5.0.zip&version=0.5.0&platform=web-bundle',
+      headers: { ...adminAuth, 'content-type': 'application/octet-stream' },
+      payload: bundleBytes,
+    });
+    assert.equal(pubBundle.statusCode, 200);
+    assert.equal((pubBundle.json() as { asset: { sha256: string } }).asset.sha256, bundleSha);
+
+    // 3. Regular paired device checks latest update -> sees both assets and updateAvailable=true for 0.4.0/3
+    const latestRes = await ctx.app.inject({
+      method: 'GET',
+      url: '/hub/api/updates/latest?currentVersion=0.4.0&currentVersionCode=3',
+      headers: deviceAuth,
+    });
+    assert.equal(latestRes.statusCode, 200);
+    const latest = latestRes.json() as {
+      updateAvailable: boolean;
+      latestVersion: string;
+      latestVersionCode: number;
+      manifest: { notes: string; assets: Array<{ name: string; platform: string; sha256: string; url: string }> };
+    };
+    assert.equal(latest.updateAvailable, true);
+    assert.equal(latest.latestVersion, '0.5.0');
+    assert.equal(latest.latestVersionCode, 4);
+    assert.ok(latest.manifest.notes.includes('Watchdog Rollback'));
+    assert.equal(latest.manifest.assets.length, 2);
+
+    // 4. Same version + versionCode reports up-to-date
+    const sameRes = await ctx.app.inject({
+      method: 'GET',
+      url: '/hub/api/updates/latest?currentVersion=0.5.0&currentVersionCode=4',
+      headers: deviceAuth,
+    });
+    assert.equal((sameRes.json() as { updateAvailable: boolean }).updateAvailable, false);
+
+    // 5. Device downloads APK via query token (like Android DownloadManager/HttpURLConnection) and verifies SHA-256 header
+    const dlApk = await ctx.app.inject({
+      method: 'GET',
+      url: `/hub/api/updates/assets/TailDeck-v0.5.0-release.apk?token=${encodeURIComponent(deviceToken)}`,
+    });
+    assert.equal(dlApk.statusCode, 200);
+    assert.equal(dlApk.headers['content-type'], 'application/vnd.android.package-archive');
+    assert.equal(dlApk.headers['x-content-sha256'], apkSha);
+    assert.ok(dlApk.rawPayload.equals(apkBytes));
+
+    // 6. Path traversal rejected
+    const badPath = await ctx.app.inject({
+      method: 'GET',
+      url: '/hub/api/updates/assets/..%2Fhub.json',
+      headers: deviceAuth,
+    });
+    assert.equal(badPath.statusCode, 400);
   } finally {
     await ctx.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

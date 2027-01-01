@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowDown,
   ArrowLeft,
+  ArrowUpCircle,
   BookMarked,
   Bot,
   Brain,
@@ -72,12 +73,13 @@ import type {
   WsServerEvent,
 } from '@taildeck/shared';
 import { buildRemoteDevPath, sanitizeSlug } from '@taildeck/shared';
-import { api, buildWsUrl, type BootstrapPayload, NodeTokenRequiredError, UnauthorizedError } from './api';
+import { api, buildWsUrl, createOtaClient, type BootstrapPayload, NodeTokenRequiredError, UnauthorizedError } from './api';
 import type { CommandAction } from './components/CommandPalette';
 import { GitPanel } from './components/GitPanel';
 import { MarkdownRenderer } from './components/MarkdownRenderer';
 import { formatFriendlyError } from './lib/errorHints';
 import { encodeImageForUpload } from './lib/encodeImage';
+import { notifyNativeOtaReady } from './lib/ota';
 import {
   applyThemeToDocument,
   getThemeById,
@@ -102,12 +104,15 @@ const ThemeStudioModal = lazy(() =>
 const FileTransferModal = lazy(() =>
   import('./components/FileTransferModal').then((m) => ({ default: m.FileTransferModal }))
 );
+const OtaUpdateModal = lazy(() =>
+  import('./components/OtaUpdateModal').then((m) => ({ default: m.OtaUpdateModal }))
+);
 
 interface Toast {
   id: number;
   message: string;
   hint?: string;
-  level: 'info' | 'success' | 'error';
+  level: 'info' | 'success' | 'warn' | 'error';
 }
 
 interface MentionOption {
@@ -369,6 +374,8 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
   const [missionTab, setMissionTab] = useState<'pipelines' | 'memory'>('pipelines');
   const [themeOpen, setThemeOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
+  const [otaOpen, setOtaOpen] = useState(false);
+  const [otaUpdateVersion, setOtaUpdateVersion] = useState<string | null>(null);
   const [liveTransferJob, setLiveTransferJob] = useState<FileTransferJob | null>(null);
   const [activityOpen, setActivityOpen] = useState(false);
   const [queuesByThread, setQueuesByThread] = useState<Record<string, QueuedPromptItem[]>>({});
@@ -461,7 +468,7 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
     });
   }, [selectedThreadId]);
 
-  const toast = useCallback((message: string, level: 'info' | 'success' | 'error' = 'info') => {
+  const toast = useCallback((message: string, level: 'info' | 'success' | 'warn' | 'error' = 'info') => {
     const parsed = level === 'error' ? formatFriendlyError(message) : { message };
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev.slice(-3), { id, message: parsed.message, hint: parsed.hint, level }]);
@@ -469,6 +476,30 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, level === 'error' ? 6000 : 3800);
   }, []);
+
+  // Confirm healthy WebView boot for Android OTA Watchdog
+  useEffect(() => {
+    void notifyNativeOtaReady();
+  }, []);
+
+  // Silent background OTA check on workstation boot (when autoCheck is not disabled)
+  useEffect(() => {
+    if (!boot || boot.config.ota?.autoCheck === false) return;
+    let cancelled = false;
+    void createOtaClient('workstation')
+      .check({ force: false, currentVersion: boot.version || __TAILDECK_VERSION__ })
+      .then((res) => {
+        if (!cancelled) {
+          setOtaUpdateVersion(res.updateAvailable ? res.latestVersion : null);
+        }
+      })
+      .catch(() => {
+        // Non-fatal silent background check
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [boot?.version, boot?.config.ota?.autoCheck, boot?.config.ota?.githubRepo, boot?.config.ota?.customManifestUrl]);
 
   const loadBootstrap = useCallback(async () => {
     setLoading(true);
@@ -1243,6 +1274,12 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
         run: () => setOpsOpen(true),
       },
       {
+        id: 'open-ota',
+        label: '检查更新与 OTA 升级中心',
+        category: '运维',
+        run: () => setOtaOpen(true),
+      },
+      {
         id: 'flush-all',
         label: '强制双向 Flush 所有 Mutagen 同步',
         category: '同步',
@@ -1635,6 +1672,21 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
           >
             <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
             <span className="hidden lg:inline">文件中心</span>
+          </button>
+
+          <button
+            onClick={() => setOtaOpen(true)}
+            className="relative inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20"
+            title={otaUpdateVersion ? `发现新版本 v${otaUpdateVersion}，点击打开 OTA 升级中心` : '检查更新与 OTA 升级中心'}
+          >
+            <ArrowUpCircle className="h-3.5 w-3.5 text-emerald-400" />
+            <span className="hidden xl:inline">OTA 升级</span>
+            {otaUpdateVersion && (
+              <span className="absolute -right-1 -top-1 flex h-2.5 w-2.5">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0e1420]" />
+              </span>
+            )}
           </button>
 
           <button
@@ -2965,6 +3017,20 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
             onToast={toast}
           />
         )}
+
+        {otaOpen && (
+          <OtaUpdateModal
+            open={otaOpen}
+            onClose={() => setOtaOpen(false)}
+            scope="workstation"
+            currentVersion={boot.version || __TAILDECK_VERSION__}
+            otaConfig={boot.config.ota}
+            onOtaConfigUpdated={(nextOta) =>
+              setBoot((prev) => (prev ? { ...prev, config: { ...prev.config, ota: nextOta } } : prev))
+            }
+            onToast={toast}
+          />
+        )}
       </Suspense>
 
       {/* Toasts with actionable hints */}
@@ -2975,9 +3041,11 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
             className={`pointer-events-auto rounded-lg border px-3 py-2 text-xs shadow-xl ${
               t.level === 'error'
                 ? 'border-rose-500/50 bg-rose-950/95 text-rose-200'
-                : t.level === 'success'
-                  ? 'border-emerald-500/50 bg-emerald-950/95 text-emerald-200'
-                  : 'border-slate-700 bg-slate-900/95 text-slate-200'
+                : t.level === 'warn'
+                  ? 'border-amber-500/50 bg-amber-950/95 text-amber-200'
+                  : t.level === 'success'
+                    ? 'border-emerald-500/50 bg-emerald-950/95 text-emerald-200'
+                    : 'border-slate-700 bg-slate-900/95 text-slate-200'
             }`}
           >
             <div>{t.message}</div>

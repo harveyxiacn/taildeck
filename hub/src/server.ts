@@ -7,18 +7,30 @@ import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
 import type WebSocket from 'ws';
-import { sanitizeSlug } from '@taildeck/shared';
+import { sanitizeSlug, type OtaAssetPlatform } from '@taildeck/shared';
 import { HubConfigManager } from './config.js';
 import { HubNodeDiscovery, readPublicKeyText } from './discovery.js';
 import { HubFileService } from './files.js';
 import { proxyHttpToNode, proxyWsToNode } from './proxy.js';
 import { attachLocalHubPty, attachRemoteHubSshPty, type HubTerminalMode } from './terminal.js';
+import { HubUpdateManager } from './updates.js';
+
+function readHubVersion(): string {
+  try {
+    const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    return parsed.version || '0.5.0';
+  } catch {
+    return '0.5.0';
+  }
+}
 
 export interface TailDeckHubContext {
   app: FastifyInstance;
   configManager: HubConfigManager;
   discovery: HubNodeDiscovery;
   files: HubFileService;
+  updates: HubUpdateManager;
   close: () => Promise<void>;
 }
 
@@ -60,10 +72,20 @@ function extractBearerOrQueryToken(req: FastifyRequest): string | undefined {
 export async function createTailDeckHubServer(options: {
   configPath?: string;
   webDistDir?: string;
+  releasesDir?: string;
+  githubRepo?: string;
+  fetchImpl?: typeof fetch;
 } = {}): Promise<TailDeckHubContext> {
+  const hubVersion = readHubVersion();
   const configManager = new HubConfigManager(options.configPath);
   const discovery = new HubNodeDiscovery(configManager);
   const files = new HubFileService(configManager, discovery);
+  const updates = new HubUpdateManager({
+    configManager,
+    releasesDir: options.releasesDir,
+    githubRepo: options.githubRepo,
+    fetchImpl: options.fetchImpl,
+  });
 
   const app = Fastify({ logger: false, bodyLimit: 15 * 1024 * 1024 });
 
@@ -81,8 +103,16 @@ export async function createTailDeckHubServer(options: {
   });
 
   app.addContentTypeParser(
-    ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'application/octet-stream'],
+    ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
     { parseAs: 'buffer', bodyLimit: 10 * 1024 * 1024 },
+    (_req, body, done) => {
+      done(null, Buffer.isBuffer(body) ? body : Buffer.from(body));
+    }
+  );
+
+  app.addContentTypeParser(
+    ['application/octet-stream', 'application/vnd.android.package-archive', 'application/zip'],
+    { parseAs: 'buffer', bodyLimit: 80 * 1024 * 1024 },
     (_req, body, done) => {
       done(null, Buffer.isBuffer(body) ? body : Buffer.from(body));
     }
@@ -109,7 +139,7 @@ export async function createTailDeckHubServer(options: {
     return {
       ok: true,
       mode: 'hub',
-      version: '0.4.0',
+      version: hubVersion,
       hostname: os.hostname(),
       publicUrl: cfg.publicUrl,
     };
@@ -551,6 +581,87 @@ export async function createTailDeckHubServer(options: {
     return { aborted: files.abortTransfer(jobId) };
   });
 
+  // OTA Update Distribution & GitHub Releases Acceleration Cache
+  app.get('/hub/api/updates/latest', { preHandler: requireHubAuth }, async (req) => {
+    const q = (req.query || {}) as { force?: string; currentVersion?: string; currentVersionCode?: string };
+    const code = q.currentVersionCode ? Number(q.currentVersionCode) : undefined;
+    return updates.getLatestCheck({
+      force: q.force === '1' || q.force === 'true',
+      currentVersion: q.currentVersion || undefined,
+      currentVersionCode: Number.isFinite(code) ? code : undefined,
+      defaultVersion: hubVersion,
+    });
+  });
+
+  app.get('/hub/api/updates/assets/:fileName', { preHandler: requireHubAuth }, async (req, reply) => {
+    const { fileName } = req.params as { fileName: string };
+    try {
+      const asset = await updates.openAssetStream(fileName);
+      reply.header('Content-Type', asset.contentType);
+      reply.header('Content-Length', String(asset.size));
+      reply.header('Content-Disposition', hubContentDisposition(asset.fileName, false));
+      reply.header('X-Content-SHA256', asset.sha256);
+      reply.header('Cache-Control', 'private, max-age=300');
+      return reply.send(asset.stream);
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
+  app.post('/hub/api/updates/publish', async (req, reply) => {
+    const token = extractBearerOrQueryToken(req);
+    const verified = configManager.verifyAuthToken(token);
+    if (!verified.ok) {
+      return reply.code(401).send({ error: 'Unauthorized', message: '需要管理员密钥' });
+    }
+    if (!verified.isAdmin) {
+      return reply.code(403).send({ error: 'Forbidden', message: '仅 Hub 管理员可发布 OTA 资产' });
+    }
+
+    const q = (req.query || {}) as {
+      fileName?: string;
+      version?: string;
+      platform?: string;
+      versionCode?: string;
+      tag?: string;
+      notes?: string;
+    };
+    const allowedPlatforms: ReadonlySet<string> = new Set(['android-apk', 'web-bundle', 'macos', 'windows', 'linux']);
+    if (!q.fileName || !q.version || !q.platform || !allowedPlatforms.has(q.platform)) {
+      return reply.code(400).send({ error: '缺少或非法的 fileName / version / platform 参数' });
+    }
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (buf.length === 0) {
+      return reply.code(400).send({ error: '上传文件体不能为空' });
+    }
+
+    let notes = q.notes;
+    const b64Notes = req.headers['x-ota-notes-base64'];
+    if (typeof b64Notes === 'string' && b64Notes.trim()) {
+      try {
+        notes = Buffer.from(b64Notes.trim(), 'base64').toString('utf8');
+      } catch {
+        // ignore invalid base64 header, fall back to query notes
+      }
+    }
+    const parsedCode = q.versionCode ? Number(q.versionCode) : undefined;
+
+    try {
+      const published = await updates.publishLocalAsset({
+        fileName: q.fileName,
+        buffer: buf,
+        version: q.version,
+        platform: q.platform as OtaAssetPlatform,
+        versionCode: Number.isFinite(parsedCode) ? parsedCode : undefined,
+        tag: q.tag || undefined,
+        notes,
+      });
+      return { ok: true, ...published };
+    } catch (err) {
+      return sendHubFileError(reply, err);
+    }
+  });
+
   // Direct interactive SSH / local shell PTY WebSocket for ANY online machine
   app.get('/hub/ws/ssh', { websocket: true }, async (socket, req) => {
     const ws = socket as unknown as WebSocket;
@@ -662,6 +773,7 @@ export async function createTailDeckHubServer(options: {
     configManager,
     discovery,
     files,
+    updates,
     close: async () => {
       await files.close().catch(() => {});
       await app.close();

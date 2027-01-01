@@ -1,0 +1,96 @@
+name: Release TailDeck
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all workspaces
+        run: npm run build
+
+      - name: Run unit & integration tests
+        run: npm test
+
+      - name: Package Web Bundle & OTA Manifest
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          mkdir -p release-artifacts
+
+          # Package web-bundle zip for mobile OTA hot-update
+          BUNDLE_NAME="web-bundle-v${VERSION}.zip"
+          (cd web/dist && zip -qr "../../release-artifacts/${BUNDLE_NAME}" .)
+          export TAG VERSION BUNDLE_NAME
+
+          # Compute SHA-256 checksums and emit OTA manifest.json
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const crypto = require("node:crypto");
+
+            const tag = process.env.TAG;
+            const version = process.env.VERSION;
+            const repo = process.env.GITHUB_REPOSITORY;
+            const artifactsDir = path.resolve("release-artifacts");
+            const bundleName = process.env.BUNDLE_NAME;
+            const bundlePath = path.join(artifactsDir, bundleName);
+            const buf = fs.readFileSync(bundlePath);
+            const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+
+            // Read Android versionCode from mobile/package.json
+            let versionCode;
+            try {
+              const mobilePkg = JSON.parse(fs.readFileSync("mobile/package.json", "utf8"));
+              if (Number.isInteger(mobilePkg.androidVersionCode)) versionCode = mobilePkg.androidVersionCode;
+            } catch {}
+
+            const manifest = {
+              version,
+              ...(versionCode ? { versionCode } : {}),
+              tag,
+              publishedAt: new Date().toISOString(),
+              notes: `TailDeck ${tag} release.`,
+              source: "github",
+              assets: [
+                {
+                  name: bundleName,
+                  url: `https://github.com/${repo}/releases/download/${tag}/${bundleName}`,
+                  size: buf.length,
+                  sha256,
+                  platform: "web-bundle",
+                },
+              ],
+            };
+            fs.writeFileSync(path.join(artifactsDir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+            fs.writeFileSync(path.join(artifactsDir, "SHA256SUMS.txt"), `${sha256}  ${bundleName}\n`);
+          '
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-artifacts/*
