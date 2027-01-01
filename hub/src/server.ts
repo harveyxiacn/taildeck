@@ -89,7 +89,7 @@ export async function createTailDeckHubServer(options: {
     return {
       ok: true,
       mode: 'hub',
-      version: '0.2.2',
+      version: '0.3.0',
       hostname: os.hostname(),
       publicUrl: cfg.publicUrl,
     };
@@ -328,6 +328,25 @@ export async function createTailDeckHubServer(options: {
     if (!node) return reply.code(404).send({ error: `找不到在线机器: ${nodeId}` });
     const metrics = await discovery.probeMachineMetrics(node);
     return { metrics };
+  });
+
+  // Direct remote Agent Process Guardian kill (works from mobile even if workstation is asleep)
+  app.post('/hub/api/machines/:nodeId/processes/kill', { preHandler: requireHubAuth }, async (req, reply) => {
+    const { nodeId } = req.params as { nodeId: string };
+    const node = await discovery.findNode(nodeId);
+    if (!node) return reply.code(404).send({ error: `找不到在线机器: ${nodeId}` });
+    const body = (req.body || {}) as { pids?: number[]; killOrphansOnly?: boolean };
+    if (body.pids !== undefined && !Array.isArray(body.pids)) {
+      return reply.code(400).send({ error: 'pids 必须为数组' });
+    }
+    try {
+      return await discovery.killMachineProcesses(node, {
+        pids: body.pids,
+        killOrphansOnly: body.killOrphansOnly,
+      });
+    } catch (err) {
+      return reply.code(502).send({ error: err instanceof Error ? err.message : '终止远端进程失败' });
+    }
   });
 
   // Direct interactive SSH / local shell PTY WebSocket for ANY online machine

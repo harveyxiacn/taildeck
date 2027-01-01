@@ -3,7 +3,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  ActiveTaskSummary,
   AgentEngine,
+  QueuedPromptItem,
   AgentRoleConfig,
   CheckpointRecord,
   HostConfig,
@@ -345,6 +347,7 @@ interface PendingApprovalInternal {
 }
 
 export class AgentDispatcher {
+  private readonly queues = new Map<string, QueuedPromptItem[]>();
   private readonly active = new Map<string, ActiveExecution>();
   private readonly remoteCleanups = new Set<Promise<void>>();
   private readonly approvals = new Map<string, PendingApprovalInternal>();
@@ -361,6 +364,83 @@ export class AgentDispatcher {
 
   isRunning(threadId: string): boolean {
     return this.active.has(threadId);
+  }
+
+  getActiveTasks(): ActiveTaskSummary[] {
+    const tasks: ActiveTaskSummary[] = [];
+    for (const [threadId, exec] of this.active) {
+      const thread = this.store.getThread(threadId);
+      if (!thread) continue;
+      tasks.push({
+        threadId, projectId: thread.projectId, title: thread.title,
+        hostId: exec.hostId, engine: exec.engine,
+        model: exec.lastModel ?? thread.model ?? undefined,
+        effort: thread.effort ?? undefined,
+        startedAt: new Date(exec.startedAt).toISOString(),
+        hasRemotePid: Boolean(exec.remotePidFile),
+      });
+    }
+    return tasks;
+  }
+
+  listQueuedPrompts(threadId?: string): Record<string, QueuedPromptItem[]> {
+    if (threadId !== undefined) return { [threadId]: [...(this.queues.get(threadId) ?? [])] };
+    return Object.fromEntries(Array.from(this.queues, ([id, items]) => [id, [...items]]));
+  }
+
+  private publishQueue(threadId: string, queue: QueuedPromptItem[]): QueuedPromptItem[] {
+    if (!queue.length) this.queues.delete(threadId);
+    const items = [...queue];
+    this.broadcast({ type: 'queue_updated', threadId, items });
+    return items;
+  }
+
+  enqueuePrompt(
+    threadId: string, input: Omit<QueuedPromptItem, 'id' | 'threadId' | 'createdAt'>
+  ): { queued: QueuedPromptItem; items: QueuedPromptItem[] } {
+    if (!this.store.getThread(threadId)) throw new Error('会话不存在');
+    if (typeof input.prompt !== 'string' || !input.prompt.trim()) throw new Error('请输入要执行的任务内容');
+    const queue = this.queues.get(threadId) ?? [];
+    if (queue.length >= 20) throw new Error('每个会话最多排队 20 条任务');
+    const queued: QueuedPromptItem = {
+      threadId, prompt: input.prompt.trim(),
+      attachments: input.attachments?.slice(), imagePaths: input.imagePaths?.slice(),
+      overrideHostId: input.overrideHostId, overrideEngine: input.overrideEngine,
+      overrideModel: input.overrideModel, overrideEffort: input.overrideEffort,
+      overridePolicy: input.overridePolicy,
+      id: `q_${crypto.randomBytes(6).toString('hex')}`, createdAt: new Date().toISOString(),
+    };
+    queue.push(queued);
+    this.queues.set(threadId, queue);
+    const items = this.publishQueue(threadId, queue);
+    if (!this.active.has(threadId)) this.drainQueue(threadId);
+    return { queued, items };
+  }
+
+  cancelQueuedPrompt(threadId: string, queueId: string): { removed: boolean; items: QueuedPromptItem[] } {
+    const queue = this.queues.get(threadId) ?? [];
+    const index = queue.findIndex((item) => item.id === queueId);
+    if (index < 0) return { removed: false, items: [...queue] };
+    queue.splice(index, 1);
+    return { removed: true, items: this.publishQueue(threadId, queue) };
+  }
+
+  private drainQueue(threadId: string): void {
+    if (!this.queues.has(threadId)) return;
+    queueMicrotask(() => {
+      // Recheck after cancellation or a competing submit. sendPrompt claims active synchronously.
+      const queue = this.queues.get(threadId);
+      if (!queue?.length || this.active.has(threadId)) return;
+      const item = queue.shift()!;
+      this.publishQueue(threadId, queue);
+      void this.sendPrompt(item).catch((err: unknown) => {
+        this.broadcast({
+          type: 'notification', threadId, level: 'error', title: '排队任务启动失败',
+          body: err instanceof Error ? err.message : String(err),
+        });
+        if (!this.active.has(threadId)) this.drainQueue(threadId);
+      });
+    });
   }
 
   waitForCompletion(threadId: string): Promise<void> {
@@ -1057,6 +1137,7 @@ export class AgentDispatcher {
       this.active.delete(thread.id);
       this.emitThread(thread.id);
       this.notifyCompletionWaiters(thread.id);
+      if (!execEntry.aborted) this.drainQueue(thread.id);
     }
   }
 
@@ -1393,6 +1474,7 @@ export class AgentDispatcher {
       this.active.delete(thread.id);
       this.emitThread(thread.id);
       this.notifyCompletionWaiters(thread.id);
+      if (!execEntry.aborted) this.drainQueue(thread.id);
     }
   }
 

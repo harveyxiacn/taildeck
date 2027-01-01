@@ -1,7 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AtSign,
+  Bot,
   Check,
+  Columns2,
   ExternalLink,
   FileCode2,
   FileText,
@@ -17,16 +19,19 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Rows3,
   Save,
   Search,
   Sparkles,
   Square,
   Trash2,
   UploadCloud,
+  X,
 } from 'lucide-react';
 import type {
   CheckpointRecord,
   GitDiffFile,
+  GitDiffHunk,
   GitStatusPayload,
   HostConfig,
   LocalRunInfo,
@@ -47,12 +52,152 @@ interface GitPanelProps {
   detectedPorts: Array<{ hostId: string; port: number }>;
   focusFile?: string | null;
   onAttachFile?: (filePath: string) => void;
+  onReviewFile?: (filePath: string) => void;
   onPortForwardsChanged: (forwards: PortForwardInfo[]) => void;
   onForkedThread?: (thread: ThreadRecord, wtPath: string, wtSlug: string) => void;
   onSelectWorktree: (wtPath: string | undefined, wtSlug: string | undefined) => void;
   onRefreshProjects: () => Promise<void>;
   onToast: (msg: string, level?: 'info' | 'success' | 'error') => void;
   refreshTrigger: number;
+}
+
+type DiffViewMode = 'unified' | 'split';
+type DiffLineKind = 'add' | 'del' | 'context' | 'note';
+
+interface DiffLine {
+  kind: DiffLineKind;
+  text: string;
+  oldNum?: number;
+  newNum?: number;
+}
+
+interface SplitRow {
+  left?: DiffLine;
+  right?: DiffLine;
+}
+
+interface DiffFileStats {
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+const DIFF_VIEW_STORAGE_KEY = 'td_diff_view';
+const WIDE_SCREEN_QUERY = '(min-width: 768px)';
+
+const DIFF_LINE_CLASS: Record<DiffLineKind, string> = {
+  add: 'bg-emerald-500/12 text-emerald-300',
+  del: 'bg-rose-500/12 text-rose-300',
+  context: 'text-slate-400',
+  note: 'italic text-slate-500',
+};
+
+function numberHunkLines(hunk: GitDiffHunk): DiffLine[] {
+  let oldLine = hunk.oldStart;
+  let newLine = hunk.newStart;
+  return hunk.lines.map((text): DiffLine => {
+    if (text.startsWith('+')) return { kind: 'add', text, newNum: newLine++ };
+    if (text.startsWith('-')) return { kind: 'del', text, oldNum: oldLine++ };
+    // The "No newline at end of file" marker is not a source line, so it must not advance numbering.
+    if (text.startsWith('\\')) return { kind: 'note', text };
+    return { kind: 'context', text, oldNum: oldLine++, newNum: newLine++ };
+  });
+}
+
+/** Pairs each run of deletions with the additions that follow it, row by row. */
+function buildSplitRows(lines: DiffLine[]): SplitRow[] {
+  const rows: SplitRow[] = [];
+  let dels: DiffLine[] = [];
+  let adds: DiffLine[] = [];
+  let prevKind: DiffLineKind = 'context';
+
+  const flush = () => {
+    for (let i = 0; i < Math.max(dels.length, adds.length); i++) {
+      rows.push({ left: dels[i], right: adds[i] });
+    }
+    dels = [];
+    adds = [];
+  };
+
+  for (const line of lines) {
+    if (line.kind === 'note') {
+      if (prevKind === 'del') dels.push(line);
+      else if (prevKind === 'add') adds.push(line);
+      else rows.push({ left: line, right: line });
+      continue;
+    }
+    if (line.kind === 'del') {
+      if (adds.length > 0) flush();
+      dels.push(line);
+    } else if (line.kind === 'add') {
+      adds.push(line);
+    } else {
+      flush();
+      rows.push({ left: line, right: line });
+    }
+    prevKind = line.kind;
+  }
+  flush();
+  return rows;
+}
+
+const SplitCell: React.FC<{ line?: DiffLine; num?: number; divider?: boolean }> = ({ line, num, divider }) => (
+  <div
+    className={`flex min-w-0 ${divider ? 'border-r border-slate-700/80' : ''} ${
+      line ? DIFF_LINE_CLASS[line.kind] : 'bg-slate-900/50'
+    }`}
+  >
+    <span className="w-8 shrink-0 select-none border-r border-slate-800/80 pr-1.5 text-right text-[10px] text-slate-600">
+      {num ?? ''}
+    </span>
+    <span className="min-w-0 flex-1 whitespace-pre-wrap break-all px-2">{line?.text || ' '}</span>
+  </div>
+);
+
+const HunkBody: React.FC<{ hunk: GitDiffHunk; split: boolean }> = ({ hunk, split }) => {
+  const lines = useMemo(() => numberHunkLines(hunk), [hunk]);
+  const rows = useMemo(() => (split ? buildSplitRows(lines) : []), [lines, split]);
+
+  return (
+    <div className="overflow-x-auto py-1">
+      {split ? (
+        <div className="min-w-[560px]">
+          {rows.map((row, idx) => (
+            <div key={idx} className="grid grid-cols-2 leading-5">
+              <SplitCell line={row.left} num={row.left?.oldNum} divider />
+              <SplitCell line={row.right} num={row.right?.newNum} />
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="w-max min-w-full">
+          {lines.map((line, idx) => (
+            <div key={idx} className={`flex leading-5 ${DIFF_LINE_CLASS[line.kind]}`}>
+              <span className="w-8 shrink-0 select-none pr-1.5 text-right text-[10px] text-slate-600">
+                {line.oldNum ?? ''}
+              </span>
+              <span className="w-8 shrink-0 select-none border-r border-slate-800/80 pr-1.5 text-right text-[10px] text-slate-600">
+                {line.newNum ?? ''}
+              </span>
+              <span className="whitespace-pre pl-2">{line.text || ' '}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+function useWideScreen(): boolean {
+  const [wide, setWide] = useState(() => window.matchMedia(WIDE_SCREEN_QUERY).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(WIDE_SCREEN_QUERY);
+    const onChange = () => setWide(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  return wide;
 }
 
 export const GitPanel: React.FC<GitPanelProps> = ({
@@ -65,6 +210,7 @@ export const GitPanel: React.FC<GitPanelProps> = ({
   detectedPorts,
   focusFile,
   onAttachFile,
+  onReviewFile,
   onPortForwardsChanged,
   onForkedThread,
   onSelectWorktree,
@@ -76,6 +222,12 @@ export const GitPanel: React.FC<GitPanelProps> = ({
   const [status, setStatus] = useState<GitStatusPayload | null>(null);
   const [diffs, setDiffs] = useState<GitDiffFile[]>([]);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [diffFilter, setDiffFilter] = useState('');
+  const [diffStats, setDiffStats] = useState<Record<string, DiffFileStats>>({});
+  const [diffView, setDiffView] = useState<DiffViewMode>(() =>
+    localStorage.getItem(DIFF_VIEW_STORAGE_KEY) === 'split' ? 'split' : 'unified'
+  );
+  const wideScreen = useWideScreen();
   const [commitMsg, setCommitMsg] = useState('');
   const [generatingCommit, setGeneratingCommit] = useState(false);
   const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
@@ -123,6 +275,8 @@ export const GitPanel: React.FC<GitPanelProps> = ({
       const st = await api.gitStatus(project.id, activeWorktreePath);
       if (seq !== statusSeqRef.current) return;
       setStatus(st);
+      // Cached line counts may be outdated after any status change; the selected file reloads right away.
+      setDiffStats({});
       setSelectedFile((prev) => {
         if (prev && st.files.some((f) => f.path === prev)) return prev;
         return st.files[0]?.path || null;
@@ -144,6 +298,14 @@ export const GitPanel: React.FC<GitPanelProps> = ({
       const df = await api.gitDiff(project.id, activeWorktreePath, fileToLoad);
       if (seq !== diffSeqRef.current) return;
       setDiffs(df.diffs);
+      if (df.diffs.length > 0) {
+        const stats: DiffFileStats = {
+          additions: df.diffs.reduce((sum, d) => sum + d.additions, 0),
+          deletions: df.diffs.reduce((sum, d) => sum + d.deletions, 0),
+          binary: df.diffs.some((d) => d.binary),
+        };
+        setDiffStats((prev) => ({ ...prev, [fileToLoad]: stats }));
+      }
     } catch {
       if (seq === diffSeqRef.current) setDiffs([]);
     }
@@ -156,6 +318,15 @@ export const GitPanel: React.FC<GitPanelProps> = ({
   useEffect(() => {
     void loadSelectedDiff(selectedFile);
   }, [loadSelectedDiff, selectedFile, status]);
+
+  useEffect(() => {
+    setDiffFilter('');
+  }, [project.id, activeWorktreePath]);
+
+  const changeDiffView = (mode: DiffViewMode) => {
+    setDiffView(mode);
+    localStorage.setItem(DIFF_VIEW_STORAGE_KEY, mode);
+  };
 
   // Open file preview automatically when user clicks a file path chip inside Markdown
   const openFilePreview = useCallback(
@@ -251,6 +422,12 @@ export const GitPanel: React.FC<GitPanelProps> = ({
   };
 
   const projectRuns = localRuns.filter((r) => r.projectId === project.id);
+  const diffQuery = diffFilter.trim().toLowerCase();
+  const changedFiles = status?.files ?? [];
+  const visibleFiles = diffQuery
+    ? changedFiles.filter((f) => f.path.toLowerCase().includes(diffQuery))
+    : changedFiles;
+  const splitActive = diffView === 'split' && wideScreen;
 
   return (
     <div className="flex h-full flex-col bg-[#0d121c] text-slate-200">
@@ -326,13 +503,48 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                 </button>
               </div>
 
+              {/* Changed files filter */}
+              {changedFiles.length > 0 && (
+                <div className="flex items-center gap-1.5 border-b border-slate-800/70 px-3 py-1.5 text-xs">
+                  <Search className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                  <input
+                    value={diffFilter}
+                    onChange={(e) => setDiffFilter(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') setDiffFilter('');
+                    }}
+                    placeholder="按路径过滤变更文件..."
+                    aria-label="按路径过滤变更文件"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="min-w-0 flex-1 bg-transparent font-mono text-slate-200 placeholder:text-slate-500 focus:outline-none"
+                  />
+                  {diffFilter && (
+                    <button
+                      type="button"
+                      onClick={() => setDiffFilter('')}
+                      className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                      title="清除过滤"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                  <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                    {diffQuery ? `${visibleFiles.length}/${changedFiles.length}` : changedFiles.length}
+                  </span>
+                </div>
+              )}
+
               {/* Changed files list */}
               <div className="max-h-40 overflow-y-auto border-b border-slate-800/70">
-                {!status || status.files.length === 0 ? (
+                {changedFiles.length === 0 ? (
                   <div className="px-3 py-3 text-xs text-slate-500">工作区干净，暂无未提交修改。</div>
+                ) : visibleFiles.length === 0 ? (
+                  <div className="px-3 py-3 text-xs text-slate-500">没有路径匹配「{diffFilter.trim()}」的变更文件。</div>
                 ) : (
                   <div className="divide-y divide-slate-800/50">
-                    {status.files.map((f) => (
+                    {visibleFiles.map((f) => (
                       <div
                         key={f.path}
                         onClick={() => setSelectedFile(f.path)}
@@ -352,9 +564,21 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                           >
                             {f.untracked ? 'U' : `${f.indexStatus}${f.workTreeStatus}`.trim()}
                           </span>
-                          <span className="truncate font-mono">{f.path}</span>
+                          <span className="truncate font-mono" title={f.path}>
+                            {f.path}
+                          </span>
                         </div>
                         <div className="flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          {diffStats[f.path] &&
+                            (diffStats[f.path].binary ? (
+                              <span className="mr-0.5 rounded bg-slate-800 px-1 font-mono text-[10px] text-slate-400">BIN</span>
+                            ) : (
+                              <span className="mr-0.5 font-mono text-[10px]">
+                                <span className="text-emerald-400">+{diffStats[f.path].additions}</span>
+                                <span className="text-slate-600"> / </span>
+                                <span className="text-rose-400">-{diffStats[f.path].deletions}</span>
+                              </span>
+                            ))}
                           {onAttachFile && (
                             <button
                               onClick={() => onAttachFile(f.path)}
@@ -413,6 +637,57 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                 )}
               </div>
 
+              {/* Diff toolbar: selected file, view mode, agent review */}
+              {selectedFile && (
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-slate-800/70 bg-[#101725] px-3 py-1.5 text-[11px]">
+                  <span className="min-w-0 flex-1 basis-32 truncate font-mono text-slate-200" title={selectedFile}>
+                    {selectedFile}
+                  </span>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <div className="flex rounded border border-slate-700/80 bg-slate-950 p-0.5" role="group" aria-label="Diff 视图">
+                      {(
+                        [
+                          { mode: 'unified', label: '行内', title: '行内视图 (Unified)', icon: Rows3 },
+                          { mode: 'split', label: '双栏', title: '双栏视图 (Split)，窄屏自动显示为行内', icon: Columns2 },
+                        ] as const
+                      ).map((opt) => {
+                        const Icon = opt.icon;
+                        return (
+                          <button
+                            key={opt.mode}
+                            type="button"
+                            aria-pressed={diffView === opt.mode}
+                            onClick={() => changeDiffView(opt.mode)}
+                            title={opt.title}
+                            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
+                              diffView === opt.mode
+                                ? 'bg-sky-500/20 text-sky-300'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            <Icon className="h-3 w-3" />
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {onReviewFile && (
+                      <button
+                        type="button"
+                        onClick={() => onReviewFile(selectedFile)}
+                        className="inline-flex items-center gap-1 rounded bg-indigo-600/80 px-2 py-1 font-medium text-white hover:bg-indigo-500"
+                      >
+                        <Bot className="h-3 w-3" />
+                        让 Agent 审查此 Diff
+                      </button>
+                    )}
+                  </div>
+                  {diffView === 'split' && !wideScreen && (
+                    <div className="w-full text-[10px] text-slate-500">屏幕较窄，已自动以行内视图显示。</div>
+                  )}
+                </div>
+              )}
+
               {/* Hunk-level Diff Viewer with line numbers */}
               <div className="min-h-0 flex-1 overflow-y-auto bg-[#090d15] p-2 font-mono text-[11px]">
                 {diffs.length === 0 ? (
@@ -436,8 +711,6 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                         <div className="p-2 text-slate-500">{df.rawDiff}</div>
                       ) : (
                         df.hunks.map((hunk) => {
-                          let oldLine = hunk.oldStart;
-                          let newLine = hunk.newStart;
                           return (
                             <div key={hunk.id} className="border-b border-slate-800/70 last:border-b-0">
                               <div className="flex items-center justify-between bg-slate-900/90 px-2 py-1 text-[10px] text-sky-300">
@@ -477,34 +750,7 @@ export const GitPanel: React.FC<GitPanelProps> = ({
                                   </div>
                                 )}
                               </div>
-                              <div className="overflow-x-auto py-1">
-                                {hunk.lines.map((line, idx) => {
-                                  const isAdd = line.startsWith('+');
-                                  const isDel = line.startsWith('-');
-                                  const oldNum = isAdd ? '' : String(oldLine++);
-                                  const newNum = isDel ? '' : String(newLine++);
-                                  return (
-                                    <div
-                                      key={idx}
-                                      className={`flex leading-5 ${
-                                        isAdd
-                                          ? 'bg-emerald-500/12 text-emerald-300'
-                                          : isDel
-                                            ? 'bg-rose-500/12 text-rose-300'
-                                            : 'text-slate-400'
-                                      }`}
-                                    >
-                                      <span className="w-8 shrink-0 select-none pr-1.5 text-right text-[10px] text-slate-600">
-                                        {oldNum}
-                                      </span>
-                                      <span className="w-8 shrink-0 select-none border-r border-slate-800/80 pr-1.5 text-right text-[10px] text-slate-600">
-                                        {newNum}
-                                      </span>
-                                      <span className="whitespace-pre pl-2">{line || ' '}</span>
-                                    </div>
-                                  );
-                                })}
-                              </div>
+                              <HunkBody hunk={hunk} split={splitActive} />
                             </div>
                           );
                         })

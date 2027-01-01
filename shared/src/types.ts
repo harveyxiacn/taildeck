@@ -239,11 +239,40 @@ export interface UsageAnalyticsSummary {
   totalCachedTokens: number;
   totalOutputTokens: number;
   totalCostUsd: number;
+  todayCostUsd?: number;
   avgDurationMs: number;
   byHost: Array<{ hostId: string; turns: number; costUsd: number; tokens: number; avgDurationMs: number }>;
   byEngine: Array<{ engine: string; turns: number; costUsd: number; tokens: number }>;
+  byModel?: Array<{ model: string; engine: string; turns: number; costUsd: number; tokens: number }>;
+  byDay?: Array<{ date: string; turns: number; costUsd: number; tokens: number }>;
   byProject: Array<{ projectId: string; turns: number; costUsd: number; tokens: number }>;
   recent: UsageRecord[];
+}
+
+export interface QueuedPromptItem {
+  id: string;
+  threadId: string;
+  prompt: string;
+  attachments?: string[];
+  imagePaths?: string[];
+  overrideHostId?: string;
+  overrideEngine?: AgentEngine;
+  overrideModel?: string;
+  overrideEffort?: ReasoningEffort;
+  overridePolicy?: PermissionPolicy;
+  createdAt: string;
+}
+
+export interface ActiveTaskSummary {
+  threadId: string;
+  projectId: string;
+  title: string;
+  hostId: string;
+  engine: AgentEngine;
+  model?: string;
+  effort?: ReasoningEffort;
+  startedAt: string;
+  hasRemotePid: boolean;
 }
 
 export interface ProjectMemoryRecord {
@@ -485,6 +514,7 @@ export interface TailDeckConfig {
   notifyOnComplete: boolean;
   defaultWithGit: boolean;
   syncIgnores?: string[];
+  dailyBudgetUsd?: number;
   theme?: ThemePreference;
   hub?: TailDeckHubClientConfig;
 }
@@ -545,6 +575,7 @@ export interface HubMachineMetrics {
   claudeVersion?: string;
   codexVersion?: string;
   tmuxVersion?: string;
+  agentProcesses?: RemoteAgentProcess[];
   checkedAt: string;
   error?: string;
   sshPublicKey?: string;
@@ -578,4 +609,5 @@ export type WsServerEvent =
   | { type: 'port_forwards_updated'; forwards: PortForwardInfo[] }
   | { type: 'checkpoint_created'; checkpoint: CheckpointRecord }
   | { type: 'detected_port'; threadId: string; hostId: string; port: number }
+  | { type: 'queue_updated'; threadId: string; items: QueuedPromptItem[] }
   | { type: 'notification'; title: string; body: string; threadId?: string; level: 'info' | 'success' | 'warn' | 'error' };

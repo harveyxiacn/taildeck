@@ -23,6 +23,12 @@ import type {
 } from '@taildeck/shared';
 import { getAppDataDir } from '../platform/env.js';
 
+function toLocalDateKey(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
 export function getDbFilePath(): string {
   return path.join(getAppDataDir(), 'taildeck.sqlite');
 }
@@ -623,6 +629,14 @@ export class TailDeckStore {
       createdAt: String(r.created_at),
     }));
 
+    const now = new Date();
+    const today = toLocalDateKey(now);
+    const byDay = Array.from({ length: 7 }, (_, i) => {
+      const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6 + i);
+      return { date: toLocalDateKey(date), turns: 0, costUsd: 0, tokens: 0 };
+    });
+    const days = new Map(byDay.map((day) => [day.date, day]));
+    const byModelMap = new Map<string, NonNullable<UsageAnalyticsSummary['byModel']>[number]>();
     const byHostMap = new Map<string, { hostId: string; turns: number; costUsd: number; tokens: number; durSum: number }>();
     const byEngineMap = new Map<string, { engine: string; turns: number; costUsd: number; tokens: number }>();
     const byProjMap = new Map<string, { projectId: string; turns: number; costUsd: number; tokens: number }>();
@@ -640,6 +654,20 @@ export class TailDeckStore {
       totalCost += r.costUsd;
       totalDur += r.durationMs;
       const toks = r.inputTokens + r.cachedTokens + r.outputTokens;
+
+      const model = r.model || r.engine;
+      const m = byModelMap.get(model) ?? { model, engine: r.engine, turns: 0, costUsd: 0, tokens: 0 };
+      m.turns++;
+      m.costUsd += r.costUsd;
+      m.tokens += toks;
+      byModelMap.set(model, m);
+
+      const day = days.get(toLocalDateKey(new Date(r.createdAt)));
+      if (day) {
+        day.turns++;
+        day.costUsd += r.costUsd;
+        day.tokens += toks;
+      }
 
       const h = byHostMap.get(r.hostId) || { hostId: r.hostId, turns: 0, costUsd: 0, tokens: 0, durSum: 0 };
       h.turns++;
@@ -661,7 +689,26 @@ export class TailDeckStore {
       byProjMap.set(r.projectId, p);
     }
 
+    // Keep the existing 500-turn summary window, but count full local days.
+    if (records.length === 500) {
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+      const older = this.db.prepare(`
+        SELECT created_at, cost_usd, input_tokens + cached_tokens + output_tokens AS tokens
+        FROM usage_records WHERE created_at >= ? ORDER BY created_at DESC LIMIT -1 OFFSET 500
+      `).iterate(start.toISOString());
+      for (const row of older) {
+        const day = days.get(toLocalDateKey(new Date(String(row.created_at))));
+        if (!day) continue;
+        day.turns++;
+        day.costUsd += Number(row.cost_usd) || 0;
+        day.tokens += Number(row.tokens) || 0;
+      }
+    }
+
     return {
+      todayCostUsd: days.get(today)!.costUsd,
+      byDay,
+      byModel: [...byModelMap.values()].sort((a, b) => b.costUsd - a.costUsd || b.turns - a.turns),
       totalTurns: records.length,
       totalInputTokens: totalInput,
       totalCachedTokens: totalCached,

@@ -1,4 +1,5 @@
 import type {
+  ActiveTaskSummary,
   AgentCatalogItem,
   AgentEngine,
   AgentRoleConfig,
@@ -25,6 +26,7 @@ import type {
   ProjectInfo,
   ProjectMemoryRecord,
   PromptTemplate,
+  QueuedPromptItem,
   ReasoningEffort,
   RemoteAgentProcess,
   RemoteProcessKillResult,
@@ -441,6 +443,14 @@ export const hubApi = {
       getSavedToken()
     );
   },
+  killMachineProcesses: (nodeId: string, body: { pids?: number[]; killOrphansOnly?: boolean }) => {
+    const base = getActiveBaseUrl();
+    return rawRequest<{ result: RemoteProcessKillResult; metrics?: HubMachineMetrics }>(
+      `${base}/hub/api/machines/${encodeURIComponent(nodeId)}/processes/kill`,
+      getSavedToken(),
+      { method: 'POST', body: JSON.stringify(body) }
+    );
+  },
   listDevices: () => {
     const base = getActiveBaseUrl();
     return rawRequest<{ devices: HubDeviceRecord[] }>(`${base}/hub/api/devices`, getSavedToken());
@@ -785,6 +795,40 @@ export const api = {
     request<{ result: RemoteProcessKillResult; metrics?: HostMetrics }>(
       `/api/hosts/${encodeURIComponent(hostId)}/processes/kill`,
       { method: 'POST', body: JSON.stringify(body) }
+    ),
+
+  // v0.3 Prompt Queue & Global Live Activity Center
+  getActivity: () =>
+    request<{
+      activeTasks: ActiveTaskSummary[];
+      queues: Record<string, QueuedPromptItem[]>;
+      pendingApprovals: PendingApproval[];
+    }>('/api/activity'),
+  listQueuedPrompts: (threadId?: string) =>
+    request<{ queues: Record<string, QueuedPromptItem[]> }>(
+      `/api/queues${threadId ? `?threadId=${encodeURIComponent(threadId)}` : ''}`
+    ),
+  enqueuePrompt: (
+    threadId: string,
+    body: {
+      prompt: string;
+      attachments?: string[];
+      imagePaths?: string[];
+      overrideHostId?: string;
+      overrideEngine?: AgentEngine;
+      overrideModel?: string;
+      overrideEffort?: ReasoningEffort;
+      overridePolicy?: PermissionPolicy;
+    }
+  ) =>
+    request<{ queued: QueuedPromptItem; items: QueuedPromptItem[] }>(
+      `/api/threads/${encodeURIComponent(threadId)}/queue`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  cancelQueuedPrompt: (threadId: string, queueId: string) =>
+    request<{ removed: boolean; items: QueuedPromptItem[] }>(
+      `/api/threads/${encodeURIComponent(threadId)}/queue/${encodeURIComponent(queueId)}`,
+      { method: 'DELETE' }
     ),
 
   // v0.2 Port Forward Manager

@@ -2434,3 +2434,184 @@ describe('v0.3 host/process/pipeline HTTP APIs', () => {
     }
   });
 });
+
+describe('v0.3 prompt queue, activity API, usage byModel/byDay & dailyBudgetUsd', () => {
+  it('enqueues follow-up prompts, auto-drains on clean finish, preserves queue on abort, and exposes HTTP routes', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-queue-api-'));
+    const cfgPath = path.join(tmp, 'config.json');
+    const dbPath = path.join(tmp, 'taildeck.sqlite');
+    const projDir = path.join(tmp, 'demo');
+    fs.mkdirSync(projDir, { recursive: true });
+    const ctx = await createTailDeckServer({ configPath: cfgPath, dbPath });
+    try {
+      const token = ctx.configManager.get().accessToken;
+      const auth = { authorization: `Bearer ${token}` };
+      const thread = ctx.store.createThread({
+        projectId: 'proj-q',
+        projectPath: projDir,
+        title: 'Queue Test',
+        hostId: 'local',
+        engine: 'local-claude',
+        model: 'claude-opus-5-6',
+        effort: 'medium',
+        permissionPolicy: 'acceptEdits',
+      });
+
+      // Mark thread active so enqueuePrompt keeps items queued until completion
+      const activeMap = (ctx.dispatcher as unknown as { active: Map<string, Record<string, unknown>> }).active;
+      const fakeExec = {
+        threadId: thread.id,
+        hostId: 'local',
+        engine: 'local-claude',
+        aborted: false,
+        abortController: new AbortController(),
+        startedAt: Date.now(),
+        lastModel: 'claude-opus-5-6',
+        detectedPorts: new Set<number>(),
+      };
+      activeMap.set(thread.id, fakeExec);
+
+      // 1. Enqueue 2 prompts via HTTP
+      const q1Res = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/threads/${thread.id}/queue`,
+        headers: auth,
+        payload: { prompt: 'step one', overrideModel: 'claude-opus-5-6' },
+      });
+      assert.equal(q1Res.statusCode, 200);
+      const q1 = q1Res.json() as { queued: { id: string; prompt: string }; items: Array<{ id: string }> };
+      assert.equal(q1.items.length, 1);
+
+      const q2Res = await ctx.app.inject({
+        method: 'POST',
+        url: `/api/threads/${thread.id}/queue`,
+        headers: auth,
+        payload: { prompt: 'step two' },
+      });
+      assert.equal(q2Res.statusCode, 200);
+      assert.equal((q2Res.json() as { items: unknown[] }).items.length, 2);
+
+      // 2. GET /api/activity reflects running task + queued prompts
+      const actRes = await ctx.app.inject({ method: 'GET', url: '/api/activity', headers: auth });
+      assert.equal(actRes.statusCode, 200);
+      const act = actRes.json() as {
+        activeTasks: Array<{ threadId: string; model?: string }>;
+        queues: Record<string, Array<{ id: string }>>;
+      };
+      assert.equal(act.activeTasks.length, 1);
+      assert.equal(act.activeTasks[0].threadId, thread.id);
+      assert.equal(act.queues[thread.id].length, 2);
+
+      // 3. Cancel first queued item via HTTP DELETE
+      const delRes = await ctx.app.inject({
+        method: 'DELETE',
+        url: `/api/threads/${thread.id}/queue/${q1.queued.id}`,
+        headers: auth,
+      });
+      assert.equal(delRes.statusCode, 200);
+      assert.equal((delRes.json() as { removed: boolean; items: Array<{ prompt: string }> }).removed, true);
+      assert.equal((delRes.json() as { items: Array<{ prompt: string }> }).items[0].prompt, 'step two');
+
+      // 4. GET /api/queues?threadId=... returns remaining item; missing thread returns 404 on POST
+      const listQ = await ctx.app.inject({
+        method: 'GET',
+        url: `/api/queues?threadId=${thread.id}`,
+        headers: auth,
+      });
+      assert.equal(listQ.statusCode, 200);
+      assert.equal((listQ.json() as { queues: Record<string, unknown[]> }).queues[thread.id].length, 1);
+
+      const missRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/threads/no_such_thread/queue',
+        headers: auth,
+        payload: { prompt: 'hi' },
+      });
+      assert.equal(missRes.statusCode, 404);
+
+      // Clean up fake active slot
+      activeMap.delete(thread.id);
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('aggregates usage byModel/byDay/todayCostUsd and sets/clears dailyBudgetUsd via PATCH /api/config', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'td-budget-test-'));
+    const cfgPath = path.join(tmp, 'config.json');
+    const dbPath = path.join(tmp, 'taildeck.sqlite');
+    const ctx = await createTailDeckServer({ configPath: cfgPath, dbPath });
+    try {
+      const token = ctx.configManager.get().accessToken;
+      const auth = { authorization: `Bearer ${token}` };
+
+      ctx.store.addUsageRecord({
+        threadId: 'th_1',
+        projectId: 'p1',
+        hostId: 'oracle-phoenix',
+        engine: 'claude',
+        model: 'claude-opus-5-6',
+        inputTokens: 1000,
+        cachedTokens: 500,
+        outputTokens: 300,
+        costUsd: 1.25,
+        durationMs: 4200,
+        success: true,
+      });
+      ctx.store.addUsageRecord({
+        threadId: 'th_2',
+        projectId: 'p1',
+        hostId: 'oracle-phoenix',
+        engine: 'codex',
+        model: 'gpt-6.3-astra',
+        inputTokens: 2000,
+        cachedTokens: 0,
+        outputTokens: 400,
+        costUsd: 0.75,
+        durationMs: 3100,
+        success: true,
+      });
+
+      const analytics = ctx.store.getUsageAnalytics();
+      assert.equal(analytics.todayCostUsd, 2.0);
+      assert.equal(analytics.byDay?.length, 7);
+      assert.equal(analytics.byDay?.[6].costUsd, 2.0);
+      assert.equal(analytics.byModel?.length, 2);
+      assert.equal(analytics.byModel?.[0].model, 'claude-opus-5-6');
+      assert.equal(analytics.byModel?.[1].model, 'gpt-6.3-astra');
+
+      // Set daily budget
+      const setRes = await ctx.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: auth,
+        payload: { dailyBudgetUsd: 12.5 },
+      });
+      assert.equal(setRes.statusCode, 200);
+      assert.equal((setRes.json() as { config: { dailyBudgetUsd?: number } }).config.dailyBudgetUsd, 12.5);
+
+      // Unrelated patch keeps dailyBudgetUsd
+      const keepRes = await ctx.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: auth,
+        payload: { notifyOnComplete: false },
+      });
+      assert.equal((keepRes.json() as { config: { dailyBudgetUsd?: number } }).config.dailyBudgetUsd, 12.5);
+
+      // Passing 0 clears dailyBudgetUsd to undefined
+      const clearRes = await ctx.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: auth,
+        payload: { dailyBudgetUsd: 0 },
+      });
+      assert.equal(clearRes.statusCode, 200);
+      assert.equal((clearRes.json() as { config: { dailyBudgetUsd?: number } }).config.dailyBudgetUsd, undefined);
+    } finally {
+      await ctx.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

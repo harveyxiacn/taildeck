@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   ArrowDown,
   ArrowLeft,
@@ -9,6 +10,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Cloud,
   Command,
   Copy,
@@ -21,6 +23,7 @@ import {
   Image as ImageIcon,
   Laptop,
   Layers,
+  ListOrdered,
   Lock,
   MessageSquare,
   Palette,
@@ -57,6 +60,7 @@ import type {
   ProjectFileEntry,
   ProjectInfo,
   PromptTemplate,
+  QueuedPromptItem,
   ReasoningEffort,
   SearchHit,
   SyncBackendMode,
@@ -359,6 +363,8 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
   const [missionOpen, setMissionOpen] = useState(false);
   const [missionTab, setMissionTab] = useState<'pipelines' | 'memory'>('pipelines');
   const [themeOpen, setThemeOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
+  const [queuesByThread, setQueuesByThread] = useState<Record<string, QueuedPromptItem[]>>({});
   const [themePref, setThemePref] = useState<ThemePreference>(() => loadSavedThemePref());
   const [creatingThread, setCreatingThread] = useState(false);
 
@@ -500,6 +506,10 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
         .probeMetrics()
         .then((m) => setMetrics(m.metrics))
         .catch(() => undefined);
+      api
+        .listQueuedPrompts()
+        .then((qRes) => setQueuesByThread(qRes.queues || {}))
+        .catch(() => undefined);
     } catch (err) {
       if (err instanceof NodeTokenRequiredError) {
         setNodeTokenMissing(err.message);
@@ -603,6 +613,16 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
                 : [...prev, { hostId: event.hostId, port: event.port }]
             );
             toast(`检测到 ${event.hostId} 监听端口 ${event.port}，可在右侧「端口」面板一键预览`, 'info');
+          } else if (event.type === 'queue_updated') {
+            setQueuesByThread((prev) => {
+              const next = { ...prev };
+              if (event.items.length === 0) {
+                delete next[event.threadId];
+              } else {
+                next[event.threadId] = event.items;
+              }
+              return next;
+            });
           } else if (event.type === 'notification') {
             toast(`${event.title}: ${event.body}`, event.level === 'error' ? 'error' : 'success');
             if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
@@ -669,6 +689,16 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
         0
       ),
     [metrics]
+  );
+
+  const runningThreads = useMemo(() => threads.filter((t) => t.running), [threads]);
+  const activeThreadQueue = useMemo(
+    () => (selectedThreadId ? queuesByThread[selectedThreadId] || [] : []),
+    [queuesByThread, selectedThreadId]
+  );
+  const totalQueuedCount = useMemo(
+    () => Object.values(queuesByThread).reduce((sum, list) => sum + list.length, 0),
+    [queuesByThread]
   );
 
   // Live elapsed timer when active thread is running
@@ -993,6 +1023,26 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
     nearBottomRef.current = true;
 
     try {
+      const targetThread = threads.find((t) => t.id === targetThreadId);
+      if (targetThread?.running) {
+        const res = await api.enqueuePrompt(targetThreadId, {
+          prompt: text,
+          attachments: curAttachments,
+          imagePaths: curImages.map((img) => img.path),
+          overrideHostId: selectedEngine === 'local-claude' ? 'local' : selectedHostId,
+          overrideEngine: selectedEngine,
+          overrideModel: selectedModel.trim() || undefined,
+          overrideEffort: selectedEffort || undefined,
+          overridePolicy: permissionPolicy,
+        });
+        setQueuesByThread((prev) => ({ ...prev, [targetThreadId]: res.items }));
+        for (const img of curImages) {
+          URL.revokeObjectURL(img.previewUrl);
+        }
+        toast(`当前任务执行中，已加入排队（第 ${res.items.length} 位）`, 'info');
+        return;
+      }
+
       await api.sendPrompt(targetThreadId, {
         prompt: text,
         hostId: selectedEngine === 'local-claude' ? 'local' : selectedHostId,
@@ -1035,6 +1085,21 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
     setTimeout(() => textareaRef.current?.focus(), 40);
     toast(`已引用文件 ${filePath}`, 'info');
   }, [toast]);
+
+  const handleReviewFile = useCallback(
+    (filePath: string) => {
+      setAttachments((prev) => (prev.includes(filePath) ? prev : [...prev, filePath]));
+      const wtHint = activeWorktreeSlug ? `（worktree: ${activeWorktreeSlug}）` : '';
+      setPrompt(
+        `请严格审查文件 ${filePath}${wtHint} 的当前 Git Diff，重点排查潜在 Bug、边界漏洞、类型与并发风险，并给出最小修复建议。`
+      );
+      setMobileTab('chat');
+      setCenterMode('chat');
+      setTimeout(() => textareaRef.current?.focus(), 40);
+      toast(`已准备 Diff 审查提示词：${filePath}`, 'info');
+    },
+    [activeWorktreeSlug, toast]
+  );
 
   const activeRemoteCwd = useMemo(() => {
     if (!boot || !selectedProject) return undefined;
@@ -1473,6 +1538,80 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
             />
             <span className="hidden xl:inline">主题</span>
           </button>
+
+          {(runningThreads.length > 0 || totalQueuedCount > 0) && (
+            <div className="relative">
+              <button
+                onClick={() => setActivityOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/45 bg-sky-500/15 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25"
+                title="查看全部跨项目运行中任务与排队指令"
+              >
+                <Activity className="h-3.5 w-3.5 animate-pulse text-sky-400" />
+                <span>运行 {runningThreads.length}</span>
+                {totalQueuedCount > 0 && (
+                  <span className="rounded bg-violet-500/30 px-1 font-mono text-[10px] text-violet-200">
+                    排队 {totalQueuedCount}
+                  </span>
+                )}
+              </button>
+              {activityOpen && (
+                <div className="absolute right-0 top-10 z-50 w-80 max-w-[90vw] rounded-xl border border-slate-700/90 bg-[#0f1624] p-3 shadow-2xl">
+                  <div className="mb-2 flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-100">全局实时任务中心</span>
+                    <button
+                      onClick={() => setActivityOpen(false)}
+                      className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {runningThreads.length === 0 ? (
+                    <div className="py-2 text-[11px] text-slate-400">当前无运行中任务，共 {totalQueuedCount} 条排队待发</div>
+                  ) : (
+                    <div className="max-h-64 space-y-1.5 overflow-y-auto">
+                      {runningThreads.map((t) => {
+                        const proj = projects.find((p) => p.id === t.projectId);
+                        const qLen = (queuesByThread[t.id] || []).length;
+                        return (
+                          <div
+                            key={t.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-2.5 py-2 text-[11px]"
+                          >
+                            <button
+                              onClick={() => {
+                                setSelectedProjectId(t.projectId);
+                                setSelectedThreadId(t.id);
+                                setCenterMode('chat');
+                                setMobileTab('chat');
+                                setActivityOpen(false);
+                              }}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <div className="truncate font-medium text-slate-100 hover:text-sky-300">{t.title}</div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                                <span>{proj?.name || t.projectId}</span>
+                                <span>·</span>
+                                <span className="text-sky-300">{t.hostId}/{t.engine}</span>
+                                {t.model && <span className="text-violet-300">{t.model}</span>}
+                                {qLen > 0 && <span className="text-amber-300">排队 {qLen}</span>}
+                              </div>
+                            </button>
+                            <button
+                              onClick={() => void api.abortThread(t.id)}
+                              title="中止任务并清理远端进程"
+                              className="shrink-0 rounded bg-rose-600/20 px-2 py-1 text-[10px] font-medium text-rose-300 hover:bg-rose-600 hover:text-white"
+                            >
+                              中止
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           <button
             onClick={() => {
@@ -2431,6 +2570,48 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
                   </div>
                 )}
 
+                {activeThreadQueue.length > 0 && selectedThread && (
+                  <div className="mb-2 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-2 text-[11px]">
+                    <div className="mb-1 flex items-center gap-1.5 font-medium text-violet-200">
+                      <ListOrdered className="h-3.5 w-3.5 text-violet-400" />
+                      <span>排队待发（{activeThreadQueue.length} 条，当前轮完成后自动顺序执行）</span>
+                    </div>
+                    <div className="space-y-1">
+                      {activeThreadQueue.map((item, idx) => (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-2 rounded bg-slate-950/70 px-2 py-1 text-slate-200"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="font-mono text-[10px] text-violet-300">#{idx + 1}</span>
+                            <span className="truncate">{item.prompt}</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                const res = await api.cancelQueuedPrompt(selectedThread.id, item.id);
+                                setQueuesByThread((prev) => {
+                                  const next = { ...prev };
+                                  if (res.items.length === 0) delete next[selectedThread.id];
+                                  else next[selectedThread.id] = res.items;
+                                  return next;
+                                });
+                              } catch (err) {
+                                toast(err instanceof Error ? err.message : '取消排队失败', 'error');
+                              }
+                            }}
+                            title="移出队列"
+                            className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <input
                   ref={imageInputRef}
                   type="file"
@@ -2515,13 +2696,26 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
                     className="min-h-[68px] flex-1 resize-none rounded-xl border border-slate-700/90 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                   />
                   {selectedThread?.running ? (
-                    <button
-                      onClick={() => void api.abortThread(selectedThread.id)}
-                      className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-rose-600 px-4 text-xs font-semibold text-white hover:bg-rose-500"
-                    >
-                      <Square className="h-3.5 w-3.5" />
-                      中止
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {prompt.trim() && (
+                        <button
+                          disabled={!selectedProject || !selectedProject.isWritable}
+                          onClick={() => void handleSend()}
+                          title="加入当前会话排队，本轮完成后自动执行"
+                          className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-violet-600 px-3 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-40"
+                        >
+                          <Clock className="h-3.5 w-3.5" />
+                          排队
+                        </button>
+                      )}
+                      <button
+                        onClick={() => void api.abortThread(selectedThread.id)}
+                        className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 text-xs font-semibold text-white hover:bg-rose-500"
+                      >
+                        <Square className="h-3.5 w-3.5" />
+                        中止
+                      </button>
+                    </div>
                   ) : (
                     <button
                       disabled={!selectedProject || !prompt.trim() || !selectedProject.isWritable}
@@ -2570,6 +2764,7 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
                   detectedPorts={detectedPorts}
                   focusFile={focusFile}
                   onAttachFile={handleAttachFile}
+                  onReviewFile={handleReviewFile}
                   onPortForwardsChanged={setPortForwards}
                   onForkedThread={(thread, wtPath, wtSlug) => {
                     setThreads((prev) => upsertThread(prev, thread));
@@ -2695,6 +2890,11 @@ export default function App({ hubNode, onOpenHub, onConfigureHubNodeToken }: App
             hosts={boot.config.hosts}
             roles={roles}
             localClaudeAvailable={boot.platform.localClaudeAvailable}
+            dailyBudgetUsd={boot.config.dailyBudgetUsd}
+            onUpdateDailyBudget={async (usd) => {
+              const res = await api.updateConfig({ dailyBudgetUsd: usd ?? 0 });
+              setBoot((prev) => (prev ? { ...prev, config: res.config } : prev));
+            }}
             onRolesChanged={setRoles}
             onToast={toast}
           />

@@ -142,6 +142,10 @@ export class ConfigManager {
         syncIgnores: Array.isArray(parsed.syncIgnores)
           ? parsed.syncIgnores.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map((p) => p.trim())
           : undefined,
+        dailyBudgetUsd:
+          typeof parsed.dailyBudgetUsd === 'number' && Number.isFinite(parsed.dailyBudgetUsd) && parsed.dailyBudgetUsd > 0
+            ? Math.round(parsed.dailyBudgetUsd * 100) / 100
+            : undefined,
         theme: parsed.theme && typeof parsed.theme.id === 'string' ? parsed.theme : undefined,
         hub:
           parsed.hub && typeof parsed.hub.url === 'string' && typeof parsed.hub.secret === 'string'
@@ -171,9 +175,18 @@ export class ConfigManager {
   }
 
   update(patch: Partial<TailDeckConfig>): TailDeckConfig {
+    let nextDailyBudget = this.config.dailyBudgetUsd;
+    if ('dailyBudgetUsd' in patch) {
+      const raw = patch.dailyBudgetUsd;
+      nextDailyBudget =
+        typeof raw === 'number' && Number.isFinite(raw) && raw > 0
+          ? Math.round(raw * 100) / 100
+          : undefined;
+    }
     const next: TailDeckConfig = {
       ...this.config,
       ...patch,
+      dailyBudgetUsd: nextDailyBudget,
       workspaceRoots: patch.workspaceRoots
         ? Array.from(new Set(patch.workspaceRoots.map((r) => path.resolve(expandHome(r.trim()))).filter(Boolean)))
         : this.config.workspaceRoots,

@@ -38,6 +38,10 @@ export interface AgentHubModalProps {
   localClaudeAvailable?: boolean;
   onRolesChanged: (roles: AgentRoleConfig[]) => void;
   onToast: (msg: string, level?: 'info' | 'success' | 'error') => void;
+  /** Daily spend alert threshold in USD; undefined or 0 means no budget. */
+  dailyBudgetUsd?: number;
+  /** Persists the budget. Receives undefined when the user clears it. */
+  onUpdateDailyBudget?: (usd: number | undefined) => Promise<void>;
 }
 
 type HubTab = 'tools' | 'roles' | 'analytics';
@@ -161,6 +165,41 @@ function formatCost(usd: number): string {
   return `$${usd.toFixed(usd > 0 && usd < 1 ? 4 : 2)}`;
 }
 
+function localDateKey(d = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+type DayUsage = NonNullable<UsageAnalyticsSummary['byDay']>[number];
+
+/** Seven consecutive days ending today, with zero rows for days the server omitted. */
+function buildLast7Days(rows: DayUsage[]): DayUsage[] {
+  const byDate = new Map<string, DayUsage>();
+  for (const row of rows) {
+    const key = row.date.slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(key)) byDate.set(key, row);
+  }
+  // The server may be in a timezone that is already on the next day.
+  const end = [localDateKey(), ...byDate.keys()].sort().at(-1) ?? localDateKey();
+  const [y, m, d] = end.split('-').map(Number);
+  return Array.from({ length: 7 }, (_, i) => {
+    const date = new Date(Date.UTC(y, m - 1, d - 6 + i)).toISOString().slice(0, 10);
+    const row = byDate.get(date);
+    return { date, turns: row?.turns ?? 0, costUsd: row?.costUsd ?? 0, tokens: row?.tokens ?? 0 };
+  });
+}
+
+function formatBarCost(usd: number): string {
+  if (usd <= 0) return '';
+  if (usd < 0.01) return '<.01';
+  return usd >= 100 ? usd.toFixed(0) : usd.toFixed(2);
+}
+
+function budgetTone(pct: number): { bar: string; text: string; card: string } {
+  if (pct >= 95) return { bar: 'bg-rose-500', text: 'text-rose-300', card: 'border-rose-500/50 bg-rose-500/10' };
+  if (pct >= 70) return { bar: 'bg-amber-400', text: 'text-amber-300', card: 'border-amber-500/40 bg-[#111827]' };
+  return { bar: 'bg-emerald-500', text: 'text-emerald-300', card: 'border-slate-800 bg-[#111827]' };
+}
+
 function formatDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '0.0s';
   return `${(ms / 1000).toFixed(1)}s`;
@@ -203,6 +242,8 @@ export const AgentHubModal: React.FC<AgentHubModalProps> = ({
   localClaudeAvailable,
   onRolesChanged,
   onToast,
+  dailyBudgetUsd,
+  onUpdateDailyBudget,
 }) => {
   const [activeTab, setActiveTab] = useState<HubTab>(initialTab ?? 'tools');
 
@@ -226,6 +267,9 @@ export const AgentHubModal: React.FC<AgentHubModalProps> = ({
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const analyticsSeq = useRef(0);
+  const [budgetEditing, setBudgetEditing] = useState(false);
+  const [budgetDraft, setBudgetDraft] = useState('');
+  const [budgetSaving, setBudgetSaving] = useState(false);
 
   const activeHost = hosts.find((h) => h.id === target);
   const targetLabel = target === 'local' ? '本机' : activeHost ? activeHost.label : target;
@@ -427,6 +471,57 @@ export const AgentHubModal: React.FC<AgentHubModalProps> = ({
       onToast(err instanceof Error ? err.message : String(err), 'error');
     }
   }
+
+  function startEditBudget() {
+    setBudgetDraft(dailyBudgetUsd ? String(dailyBudgetUsd) : '');
+    setBudgetEditing(true);
+  }
+
+  async function handleSaveBudget() {
+    if (!onUpdateDailyBudget || budgetSaving) return;
+    const raw = budgetDraft.trim();
+    const value = raw === '' ? 0 : Number(raw);
+    if (!Number.isFinite(value) || value < 0) {
+      onToast('请输入有效的预算金额（美元），留空或 0 表示清除', 'error');
+      return;
+    }
+    setBudgetSaving(true);
+    try {
+      await onUpdateDailyBudget(value > 0 ? value : undefined);
+      setBudgetEditing(false);
+      onToast(value > 0 ? `每日预算已设为 ${formatCost(value)}` : '已清除每日预算', 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBudgetSaving(false);
+    }
+  }
+
+  const budget = dailyBudgetUsd && dailyBudgetUsd > 0 ? dailyBudgetUsd : undefined;
+  const todayCost =
+    analytics?.todayCostUsd ?? analytics?.byDay?.find((r) => r.date.slice(0, 10) === localDateKey())?.costUsd;
+  const budgetPct = budget !== undefined && todayCost !== undefined ? (todayCost / budget) * 100 : undefined;
+  const tone = budgetTone(budgetPct ?? 0);
+
+  // Some engines report tokens but no price; fall back to token share when nothing has a cost.
+  const modelRows = analytics?.byModel ?? [];
+  const modelCostTotal = modelRows.reduce((sum, r) => sum + r.costUsd, 0);
+  const modelTokenTotal = modelRows.reduce((sum, r) => sum + r.tokens, 0);
+  const modelShareByCost = modelCostTotal > 0;
+  const modelStats = modelRows
+    .map((row) => ({
+      ...row,
+      share: modelShareByCost
+        ? (row.costUsd / modelCostTotal) * 100
+        : modelTokenTotal > 0
+          ? (row.tokens / modelTokenTotal) * 100
+          : 0,
+    }))
+    .sort((a, b) => b.share - a.share || b.tokens - a.tokens);
+
+  const dayStats = analytics?.byDay ? buildLast7Days(analytics.byDay) : [];
+  const maxDayCost = Math.max(0, ...dayStats.map((r) => r.costUsd));
+  const weekCost = dayStats.reduce((sum, r) => sum + r.costUsd, 0);
 
   const totalTokens = analytics
     ? analytics.totalInputTokens + analytics.totalCachedTokens + analytics.totalOutputTokens
@@ -1076,6 +1171,108 @@ export const AgentHubModal: React.FC<AgentHubModalProps> = ({
                 </button>
               </div>
 
+              {/* Daily budget guard */}
+              <div className={`rounded-xl border p-3.5 ${tone.card}`}>
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                  <div>
+                    <div className="text-[11px] text-slate-400">今日花费</div>
+                    <div className={`mt-1 text-2xl font-semibold ${budgetPct !== undefined ? tone.text : 'text-slate-100'}`}>
+                      {todayCost !== undefined ? formatCost(todayCost) : '—'}
+                    </div>
+                  </div>
+                  {budgetEditing ? (
+                    <form
+                      className="flex flex-wrap items-center gap-1.5"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleSaveBudget();
+                      }}
+                    >
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                        每日预算 $
+                        <input
+                          autoFocus
+                          type="text"
+                          inputMode="decimal"
+                          value={budgetDraft}
+                          onChange={(e) => setBudgetDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.stopPropagation();
+                              setBudgetEditing(false);
+                            }
+                          }}
+                          placeholder="留空清除"
+                          className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-slate-100 outline-none focus:border-sky-500"
+                        />
+                      </label>
+                      <button
+                        type="submit"
+                        disabled={budgetSaving}
+                        className="rounded bg-sky-600 px-2.5 py-1.5 font-medium text-white transition hover:bg-sky-500 disabled:opacity-50"
+                      >
+                        {budgetSaving ? '保存中…' : '保存'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={budgetSaving}
+                        onClick={() => setBudgetEditing(false)}
+                        className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        取消
+                      </button>
+                    </form>
+                  ) : (
+                    <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                      <span>
+                        每日预算{' '}
+                        <span className="font-mono text-slate-100">{budget !== undefined ? formatCost(budget) : '未设置'}</span>
+                      </span>
+                      {onUpdateDailyBudget && (
+                        <button
+                          type="button"
+                          onClick={startEditBudget}
+                          className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200 transition hover:border-sky-500/50 hover:text-sky-200"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          {budget !== undefined ? '修改' : '设置预算'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+                {budget !== undefined && budgetPct !== undefined && todayCost !== undefined && (
+                  <div className="mt-3">
+                    <div
+                      role="progressbar"
+                      aria-label="今日预算使用率"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.min(100, Math.round(budgetPct))}
+                      className="h-2 overflow-hidden rounded-full bg-slate-800"
+                    >
+                      <div
+                        className={`h-full rounded-full transition-[width] duration-300 ${tone.bar}`}
+                        style={{ width: `${Math.min(100, Math.max(0, budgetPct))}%` }}
+                      />
+                    </div>
+                    <div className={`mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] ${tone.text}`}>
+                      <span className="font-mono">{budgetPct.toFixed(1)}%</span>
+                      {budgetPct >= 95 ? (
+                        <span className="inline-flex items-center gap-1 font-medium">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          {todayCost > budget
+                            ? `已超出今日预算 ${formatCost(todayCost - budget)}`
+                            : `即将用尽，仅剩 ${formatCost(budget - todayCost)}`}
+                        </span>
+                      ) : (
+                        <span>剩余 {formatCost(budget - todayCost)}</span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Metric cards */}
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 <div className="rounded-xl border border-slate-800 bg-[#111827] p-3.5">
@@ -1103,6 +1300,87 @@ export const AgentHubModal: React.FC<AgentHubModalProps> = ({
                   <div className="mt-1 text-2xl font-semibold text-amber-400">
                     {formatDuration(analytics?.avgDurationMs ?? 0)}
                   </div>
+                </div>
+              </div>
+
+              {/* Model distribution & 7-day trend */}
+              <div className="grid gap-3 lg:grid-cols-2">
+                <div className="min-w-0 rounded-xl border border-slate-800 bg-[#111827] p-3.5">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-200">按模型统计</span>
+                    {modelStats.length > 0 && (
+                      <span className="text-[10px] text-slate-500">占比按{modelShareByCost ? '花费' : ' Token '}计算</span>
+                    )}
+                  </div>
+                  {modelStats.length === 0 ? (
+                    <div className="text-[11px] text-slate-500">暂无数据</div>
+                  ) : (
+                    <div className="max-h-64 space-y-1.5 overflow-y-auto">
+                      {modelStats.map((row) => (
+                        <div key={`${row.engine}:${row.model}`} className="rounded-lg bg-slate-900/70 px-2.5 py-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-mono text-slate-200" title={row.model}>
+                              {row.model || '默认模型'}
+                            </span>
+                            <span className="shrink-0 font-mono text-[11px] text-emerald-300">{formatCost(row.costUsd)}</span>
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-between gap-2 font-mono text-[10px] text-slate-400">
+                            <span className="truncate">
+                              {engineLabel(row.engine)} · {row.turns} 轮 · {formatTokens(row.tokens)} tokens
+                            </span>
+                            <span className="shrink-0">{row.share.toFixed(1)}%</span>
+                          </div>
+                          <div className="mt-1 h-1 overflow-hidden rounded-full bg-slate-800">
+                            <div className="h-full rounded-full bg-sky-500" style={{ width: `${row.share}%` }} />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex min-w-0 flex-col rounded-xl border border-slate-800 bg-[#111827] p-3.5">
+                  <div className="mb-8 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-200">近 7 天花费趋势</span>
+                    {dayStats.length > 0 && (
+                      <span className="font-mono text-[10px] text-slate-400">合计 {formatCost(weekCost)}</span>
+                    )}
+                  </div>
+                  {dayStats.length === 0 ? (
+                    <div className="text-[11px] text-slate-500">暂无数据</div>
+                  ) : (
+                    <div className="mt-auto flex gap-1.5">
+                      {dayStats.map((row, idx) => (
+                        <button
+                          key={row.date}
+                          type="button"
+                          aria-label={`${row.date}，花费 ${formatCost(row.costUsd)}，${row.turns} 轮`}
+                          className="group relative min-w-0 flex-1 cursor-default rounded outline-none focus-visible:ring-1 focus-visible:ring-sky-500"
+                        >
+                          <div
+                            className={`pointer-events-none absolute bottom-full z-10 mb-1 hidden whitespace-nowrap rounded border border-slate-700 bg-slate-950 px-2 py-1 text-left font-mono text-[10px] text-slate-200 shadow-lg group-hover:block group-focus:block ${
+                              idx < 2 ? 'left-0' : idx > 4 ? 'right-0' : 'left-1/2 -translate-x-1/2'
+                            }`}
+                          >
+                            {row.date.slice(5)} · <span className="text-emerald-300">{formatCost(row.costUsd)}</span> · {row.turns} 轮
+                          </div>
+                          <div className="h-4 text-center font-mono text-[9px] leading-4 text-slate-400">
+                            {formatBarCost(row.costUsd)}
+                          </div>
+                          <div className="flex h-24 items-end justify-center border-b border-slate-700">
+                            <div
+                              className="w-full max-w-8 rounded-t bg-sky-500/80 transition-colors group-hover:bg-sky-400 group-focus:bg-sky-400"
+                              style={{
+                                height: maxDayCost > 0 ? `${(row.costUsd / maxDayCost) * 100}%` : 0,
+                                minHeight: row.costUsd > 0 ? 2 : 0,
+                              }}
+                            />
+                          </div>
+                          <div className="mt-1 text-center font-mono text-[10px] text-slate-400">{row.date.slice(5)}</div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
 

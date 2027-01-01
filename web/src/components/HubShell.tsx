@@ -1,6 +1,7 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Check,
   ChevronRight,
   Cloud,
@@ -14,14 +15,24 @@ import {
   RefreshCw,
   Server,
   Settings2,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Square,
   Terminal as TerminalIcon,
   Trash2,
   X,
 } from 'lucide-react';
-import type { HubDeviceRecord, HubMachineMetrics, HubNodeInfo, HubPairingCode, ThemePreference } from '@taildeck/shared';
+import type {
+  HubDeviceRecord,
+  HubMachineMetrics,
+  HubNodeInfo,
+  HubPairingCode,
+  RemoteAgentProcess,
+  RemoteProcessKillResult,
+  ThemePreference,
+} from '@taildeck/shared';
 import App from '../App';
 import {
   clearConnectionProfile,
@@ -69,6 +80,163 @@ function detectPlatformLabel(): string {
   return 'web';
 }
 
+const AUTO_REFRESH_MS = 15_000;
+
+interface KillNotice {
+  tone: 'success' | 'warn' | 'error';
+  text: string;
+}
+
+const KILL_NOTICE_CLASS: Record<KillNotice['tone'], string> = {
+  success: 'text-emerald-300',
+  warn: 'text-amber-300',
+  error: 'text-rose-300',
+};
+
+function describeKillResult(result: RemoteProcessKillResult): KillNotice {
+  const parts = [`已结束 ${result.killed.length} 个进程`];
+  if (result.skipped.length > 0) {
+    parts.push(
+      `跳过 ${result.skipped.length} 个（${result.skipped.map((s) => `PID ${s.pid}: ${s.reason}`).join('；')}）`
+    );
+  }
+  return { tone: result.skipped.length > 0 ? 'warn' : 'success', text: parts.join('，') };
+}
+
+const NodeActivityBadges: React.FC<{ node: HubNodeInfo }> = ({ node }) => {
+  const running = node.runningThreads ?? 0;
+  const pending = node.pendingApprovals ?? 0;
+  if (running <= 0 && pending <= 0) return null;
+  return (
+    <div className="mt-2 flex flex-wrap gap-1.5 text-xs font-semibold">
+      {running > 0 && (
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/50 bg-sky-500/20 px-2.5 py-0.5 text-sky-200">
+          <span className="relative flex h-2 w-2">
+            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75 motion-reduce:animate-none" />
+            <span className="relative inline-flex h-2 w-2 rounded-full bg-sky-400" />
+          </span>
+          运行中 {running}
+        </span>
+      )}
+      {pending > 0 && (
+        <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/60 bg-amber-500/25 px-2.5 py-0.5 text-amber-200">
+          <ShieldAlert className="h-3.5 w-3.5" />
+          待审批 {pending}
+        </span>
+      )}
+    </div>
+  );
+};
+
+interface NodeProcessGuardProps {
+  nodeId: string;
+  sshUser?: string;
+  processes: RemoteAgentProcess[];
+  killingKey: string | null;
+  disabled: boolean;
+  onKill: (proc: RemoteAgentProcess) => void;
+  onKillOrphans: (count: number) => void;
+}
+
+const NodeProcessGuard: React.FC<NodeProcessGuardProps> = ({
+  nodeId,
+  sshUser,
+  processes,
+  killingKey,
+  disabled,
+  onKill,
+  onKillOrphans,
+}) => {
+  const list = [...processes].sort((a, b) => Number(b.orphan) - Number(a.orphan) || b.cpuPct - a.cpuPct);
+  const orphanCount = list.filter((p) => p.orphan).length;
+
+  return (
+    <div
+      className={`mt-2 rounded-lg border bg-[#0b101b] p-2.5 text-[11px] ${
+        orphanCount > 0 ? 'border-rose-500/50' : 'border-slate-800/90'
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
+          <ShieldCheck className={`h-3.5 w-3.5 ${orphanCount > 0 ? 'text-rose-400' : 'text-sky-400'}`} />
+          远端 Agent 进程守卫
+          {sshUser && <span className="font-mono text-[10px] font-normal text-slate-500">用户 {sshUser}</span>}
+        </span>
+        {orphanCount > 0 && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => onKillOrphans(orphanCount)}
+            className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+          >
+            <ShieldAlert className="h-3.5 w-3.5" />
+            {killingKey === `${nodeId}:orphans` ? '清理中...' : `一键清理孤儿 (${orphanCount})`}
+          </button>
+        )}
+      </div>
+
+      {list.length === 0 ? (
+        <div className="mt-1.5 text-emerald-300/90">当前没有 claude / codex 进程在运行。</div>
+      ) : (
+        <div className="mt-2 max-h-72 space-y-1.5 overflow-y-auto">
+          {list.map((proc) => (
+            <div
+              key={proc.pid}
+              className={`flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 ${
+                proc.orphan ? 'border-rose-500/40 bg-rose-500/10' : 'border-slate-800/80 bg-slate-900/70'
+              }`}
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono ${
+                      proc.engine === 'claude' ? 'bg-amber-500/15 text-amber-200' : 'bg-violet-500/15 text-violet-300'
+                    }`}
+                  >
+                    {proc.engine}
+                  </span>
+                  {proc.orphan ? (
+                    <span className="inline-flex items-center gap-1 rounded border border-rose-500/60 bg-rose-500/25 px-1.5 py-0.5 font-semibold text-rose-200">
+                      <AlertTriangle className="h-3 w-3" />
+                      疑似孤儿
+                    </span>
+                  ) : proc.managedByTailDeck ? (
+                    <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
+                      TailDeck 托管
+                    </span>
+                  ) : (
+                    <span className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-slate-300">
+                      交互终端
+                    </span>
+                  )}
+                  <span className="font-mono text-slate-300">PID {proc.pid}</span>
+                </div>
+                <div className="mt-1 flex flex-wrap gap-x-3 font-mono text-[10px] text-slate-400">
+                  <span>已运行 {proc.elapsed}</span>
+                  <span>CPU {proc.cpuPct.toFixed(1)}%</span>
+                </div>
+                <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500" title={proc.command}>
+                  {proc.command}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => onKill(proc)}
+                aria-label={`结束进程 ${proc.pid}`}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
+              >
+                <Square className="h-3 w-3" />
+                {killingKey === `${nodeId}:${proc.pid}` ? '结束中...' : '结束'}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const HubShell: React.FC = () => {
   const isNative = isCapacitorNative();
   const [state, setState] = useState<ShellBootState>('probing');
@@ -98,6 +266,14 @@ export const HubShell: React.FC = () => {
   } | null>(null);
   const [metricsByNode, setMetricsByNode] = useState<Record<string, HubMachineMetrics>>({});
   const [probingNodeId, setProbingNodeId] = useState<string | null>(null);
+  const [killingKey, setKillingKey] = useState<string | null>(null);
+  const [killNotices, setKillNotices] = useState<Record<string, KillNotice>>({});
+  const [autoRefresh, setAutoRefresh] = useState(false);
+  const [autoRefreshFailed, setAutoRefreshFailed] = useState(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<Date | null>(null);
+  // Discards node lists that were requested before a newer load or a node edit.
+  const nodesSeqRef = useRef(0);
+  const nodesInFlightRef = useRef(0);
 
   // Node settings modal
   const [editingNode, setEditingNode] = useState<HubNodeInfo | null>(null);
@@ -135,15 +311,34 @@ export const HubShell: React.FC = () => {
     setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
   };
 
-  const loadNodes = useCallback(async (force = false) => {
-    setLoadingNodes(true);
-    setDashError(null);
+  const applyNodes = useCallback((next: HubNodeInfo[]) => {
+    nodesSeqRef.current++;
+    setNodes(next);
+  }, []);
+
+  // Silent loads (auto refresh) skip the spinner and leave any visible error message alone.
+  const loadNodes = useCallback(async (force = false, silent = false) => {
+    if (silent && nodesInFlightRef.current > 0) return [];
+    const seq = ++nodesSeqRef.current;
+    nodesInFlightRef.current++;
+    if (!silent) {
+      setLoadingNodes(true);
+      setDashError(null);
+    }
     try {
       const res = await hubApi.listNodes(force);
+      if (seq !== nodesSeqRef.current) return [];
       setNodes(res.nodes);
       setSshPublicKey(res.sshPublicKey);
+      setLastRefreshedAt(new Date());
+      setAutoRefreshFailed(false);
       return res.nodes;
     } catch (err) {
+      if (seq !== nodesSeqRef.current) return [];
+      if (silent && !(err instanceof UnauthorizedError)) {
+        setAutoRefreshFailed(true);
+        return [];
+      }
       if (err instanceof UnauthorizedError) {
         clearConnectionProfile();
         setState('hub-login');
@@ -153,7 +348,8 @@ export const HubShell: React.FC = () => {
       setDashError(err instanceof Error ? err.message : '加载在线机器失败');
       return [];
     } finally {
-      setLoadingNodes(false);
+      nodesInFlightRef.current--;
+      if (!silent) setLoadingNodes(false);
     }
   }, []);
 
@@ -213,6 +409,29 @@ export const HubShell: React.FC = () => {
       void loadNodes(false);
     }
   }, [state, loadNodes]);
+
+  const autoRefreshActive =
+    autoRefresh &&
+    state === 'hub-dashboard' &&
+    !terminalTarget &&
+    !editingNode &&
+    !addNodeOpen &&
+    !devicesOpen &&
+    !themeOpen;
+
+  useEffect(() => {
+    if (!autoRefreshActive) return;
+    const tick = () => {
+      if (document.visibilityState === 'visible') void loadNodes(true, true);
+    };
+    const timer = window.setInterval(tick, AUTO_REFRESH_MS);
+    // Catch up right away when the phone is unlocked or the app returns to the foreground.
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [autoRefreshActive, loadNodes]);
 
   // Handle Android hardware Back button in Capacitor
   useEffect(() => {
@@ -358,7 +577,7 @@ export const HubShell: React.FC = () => {
         patch.taildeckToken = nodeTokenInput.trim();
       }
       const res = await hubApi.updateNode(editingNode.id, patch);
-      setNodes(res.nodes);
+      applyNodes(res.nodes);
       setEditingNode(null);
     } catch (err) {
       setDashError(err instanceof Error ? err.message : '保存节点配置失败');
@@ -380,7 +599,7 @@ export const HubShell: React.FC = () => {
         taildeckPort: Number(addTdPort) || 4390,
         taildeckToken: addTdToken.trim() || undefined,
       });
-      setNodes(res.nodes);
+      applyNodes(res.nodes);
       setAddNodeOpen(false);
       setAddLabel('');
       setAddHost('');
@@ -396,7 +615,7 @@ export const HubShell: React.FC = () => {
     if (!window.confirm(`确定从 Hub 列表移除自定义机器「${node.name}」？`)) return;
     try {
       const res = await hubApi.deleteNode(node.id);
-      setNodes(res.nodes);
+      applyNodes(res.nodes);
     } catch (err) {
       setDashError(err instanceof Error ? err.message : '移除机器失败');
     }
@@ -422,6 +641,62 @@ export const HubShell: React.FC = () => {
     }
   };
 
+  const runKill = async (node: HubNodeInfo, key: string, body: { pids?: number[]; killOrphansOnly?: boolean }) => {
+    setKillingKey(`${node.id}:${key}`);
+    setKillNotices((prev) => {
+      const next = { ...prev };
+      delete next[node.id];
+      return next;
+    });
+    try {
+      const { result, metrics } = await hubApi.killMachineProcesses(node.id, body);
+      setKillNotices((prev) => ({ ...prev, [node.id]: describeKillResult(result) }));
+      if (metrics) {
+        setMetricsByNode((prev) => ({ ...prev, [node.id]: metrics }));
+      } else {
+        await handleProbeMetrics(node);
+      }
+    } catch (err) {
+      const text = `结束进程失败：${err instanceof Error ? err.message : String(err)}`;
+      setKillNotices((prev) => ({ ...prev, [node.id]: { tone: 'error', text } }));
+    } finally {
+      setKillingKey(null);
+    }
+  };
+
+  const handleKillProcess = (node: HubNodeInfo, proc: RemoteAgentProcess) => {
+    const warning = proc.orphan
+      ? '该进程没有关联的交互终端，疑似孤儿进程；也可能是 TailDeck 派发、仍在执行的任务。'
+      : proc.managedByTailDeck
+        ? '注意：该进程由 TailDeck 托管，结束后对应任务会中断。'
+        : '注意：该进程正在交互终端中使用，结束后该会话会中断。';
+    if (
+      !window.confirm(
+        `确认结束「${node.name}」上的 ${proc.engine} 进程 PID ${proc.pid}（已运行 ${proc.elapsed}）？\n\n${warning}`
+      )
+    ) {
+      return;
+    }
+    void runKill(node, String(proc.pid), { pids: [proc.pid] });
+  };
+
+  const handleKillOrphans = (node: HubNodeInfo, count: number) => {
+    // The Hub cannot tell a workstation's live headless task from a real orphan, and the running
+    // count is unknown while that workstation sleeps, so this warning is always shown.
+    const running = nodes.reduce((sum, n) => sum + (n.runningThreads ?? 0), 0);
+    const runningWarning = `\n\n注意：TailDeck 派发到这台机器、仍在执行的任务也是 headless 进程，会被一并结束。${
+      running > 0 ? `当前已知有 ${running} 个任务在运行。` : ''
+    }`;
+    if (
+      !window.confirm(
+        `确认清理「${node.name}」上的 ${count} 个疑似孤儿进程？\n\n仅清理 headless / detached 的 claude、codex 进程，交互终端中的会话会保留。${runningWarning}`
+      )
+    ) {
+      return;
+    }
+    void runKill(node, 'orphans', { killOrphansOnly: true });
+  };
+
   const openDevicesModal = async () => {
     setDevicesOpen(true);
     setGeneratedPair(null);
@@ -436,7 +711,9 @@ export const HubShell: React.FC = () => {
   const handleLogout = () => {
     clearConnectionProfile();
     setActiveNode(null);
-    setNodes([]);
+    applyNodes([]);
+    setMetricsByNode({});
+    setKillNotices({});
     setSavedProfiles(listSavedProfiles());
     setState('hub-login');
   };
@@ -720,6 +997,43 @@ export const HubShell: React.FC = () => {
             </button>
           </div>
         </div>
+        <div className="mx-auto mt-2 flex max-w-4xl items-center justify-between gap-2 text-[11px]">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoRefresh}
+            onClick={() => {
+              setAutoRefreshFailed(false);
+              setAutoRefresh((prev) => !prev);
+            }}
+            className={`inline-flex items-center gap-2 rounded-lg py-1 pr-1 ${
+              autoRefresh ? 'text-sky-200' : 'text-slate-400 hover:text-slate-200'
+            }`}
+            title="每 15 秒静默刷新机器状态；页面隐藏、打开终端或弹窗时自动暂停"
+          >
+            <span
+              className={`relative h-4 w-7 shrink-0 rounded-full transition-colors ${
+                autoRefresh ? 'bg-sky-500' : 'bg-slate-700'
+              }`}
+            >
+              <span
+                className={`absolute left-0.5 top-0.5 h-3 w-3 rounded-full bg-white transition-transform ${
+                  autoRefresh ? 'translate-x-3' : ''
+                }`}
+              />
+            </span>
+            15s 自动刷新
+          </button>
+          {autoRefresh && autoRefreshFailed ? (
+            <span className="text-amber-300">自动刷新失败，稍后重试</span>
+          ) : (
+            lastRefreshedAt && (
+              <span className="font-mono text-[10px] text-slate-500">
+                更新于 {lastRefreshedAt.toLocaleTimeString('zh-CN', { hour12: false })}
+              </span>
+            )
+          )}
+        </div>
       </header>
 
       {/* Scrollable Body */}
@@ -790,20 +1104,7 @@ export const HubShell: React.FC = () => {
                       </button>
                     </div>
 
-                    {(Boolean(node.runningThreads) || Boolean(node.pendingApprovals)) && (
-                      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
-                        {Boolean(node.runningThreads) && (
-                          <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-sky-300">
-                            {node.runningThreads} 个 Agent 运行中
-                          </span>
-                        )}
-                        {Boolean(node.pendingApprovals) && (
-                          <span className="rounded-full bg-amber-500/20 px-2 py-0.5 font-medium text-amber-300">
-                            {node.pendingApprovals} 条待审批
-                          </span>
-                        )}
-                      </div>
-                    )}
+                    <NodeActivityBadges node={node} />
 
                     <div className="mt-3 flex items-center gap-2">
                       <button
@@ -880,6 +1181,7 @@ export const HubShell: React.FC = () => {
                             <span>上次在线: {new Date(node.lastSeen).toLocaleString()}</span>
                           )}
                         </div>
+                        <NodeActivityBadges node={node} />
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -908,7 +1210,7 @@ export const HubShell: React.FC = () => {
                           Claude
                         </button>
                         <button
-                          disabled={!node.online || isProbing}
+                          disabled={!node.online || isProbing || Boolean(killingKey?.startsWith(`${node.id}:`))}
                           onClick={() => void handleProbeMetrics(node)}
                           className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-40"
                         >
@@ -969,6 +1271,27 @@ export const HubShell: React.FC = () => {
                             {m.tmuxVersion && <span className="text-slate-400">{m.tmuxVersion}</span>}
                           </div>
                         )}
+                      </div>
+                    )}
+
+                    {m?.agentProcesses && (
+                      <NodeProcessGuard
+                        nodeId={node.id}
+                        sshUser={m.user || node.sshUser}
+                        processes={m.agentProcesses}
+                        killingKey={killingKey}
+                        disabled={killingKey !== null || isProbing}
+                        onKill={(proc) => handleKillProcess(node, proc)}
+                        onKillOrphans={(count) => handleKillOrphans(node, count)}
+                      />
+                    )}
+
+                    {killNotices[node.id] && (
+                      <div
+                        role="status"
+                        className={`mt-1.5 break-words text-[11px] ${KILL_NOTICE_CLASS[killNotices[node.id].tone]}`}
+                      >
+                        {killNotices[node.id].text}
                       </div>
                     )}
                   </div>

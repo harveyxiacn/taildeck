@@ -51,8 +51,9 @@ cd "$SCRIPT_DIR/android"
 chmod +x ./gradlew
 ./gradlew assembleDebug assembleRelease
 
+APP_VERSION="$(node -p "require('$SCRIPT_DIR/package.json').version")"
 mkdir -p "$SCRIPT_DIR/dist"
-cp app/build/outputs/apk/debug/app-debug.apk "$SCRIPT_DIR/dist/TailDeck-v0.2.2-debug.apk"
+cp app/build/outputs/apk/debug/app-debug.apk "$SCRIPT_DIR/dist/TailDeck-v${APP_VERSION}-debug.apk"
 
 APKSIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
 ZIPALIGN="$ANDROID_HOME/build-tools/35.0.0/zipalign"
@@ -62,9 +63,9 @@ ZIPALIGN="$ANDROID_HOME/build-tools/35.0.0/zipalign"
   --ks-key-alias "$KEY_ALIAS" \
   --ks-pass "pass:$KEY_PASS" \
   --key-pass "pass:$KEY_PASS" \
-  --out "$SCRIPT_DIR/dist/TailDeck-v0.2.2-release.apk" \
+  --out "$SCRIPT_DIR/dist/TailDeck-v${APP_VERSION}-release.apk" \
   /tmp/taildeck-aligned.apk
-"$APKSIGNER" verify "$SCRIPT_DIR/dist/TailDeck-v0.2.2-release.apk"
+"$APKSIGNER" verify "$SCRIPT_DIR/dist/TailDeck-v${APP_VERSION}-release.apk"
 rm -f /tmp/taildeck-aligned.apk
 
 echo ""

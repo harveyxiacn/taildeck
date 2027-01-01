@@ -904,6 +904,57 @@ export async function createTailDeckServer(options: {
     return { aborted: dispatcher.abort(id) };
   });
 
+  // v0.3 Global Activity & Per-Thread Prompt Queue
+  app.get('/api/activity', { preHandler: requireAuth }, async () => ({
+    activeTasks: dispatcher.getActiveTasks(),
+    queues: dispatcher.listQueuedPrompts(),
+    pendingApprovals: dispatcher.listPendingApprovals(),
+  }));
+
+  app.get('/api/queues', { preHandler: requireAuth }, async (req) => {
+    const { threadId } = req.query as { threadId?: string };
+    return { queues: dispatcher.listQueuedPrompts(threadId) };
+  });
+
+  app.post('/api/threads/:id/queue', { preHandler: requireAuth }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!store.getThread(id)) {
+      return reply.code(404).send({ error: '会话不存在' });
+    }
+    const body = (req.body || {}) as {
+      prompt?: string;
+      attachments?: string[];
+      imagePaths?: string[];
+      overrideHostId?: string;
+      overrideEngine?: AgentEngine;
+      overrideModel?: string;
+      overrideEffort?: ReasoningEffort;
+      overridePolicy?: PermissionPolicy;
+    };
+    if (!body.prompt?.trim()) {
+      return reply.code(400).send({ error: '排队指令内容不能为空' });
+    }
+    try {
+      return dispatcher.enqueuePrompt(id, {
+        prompt: body.prompt.trim(),
+        attachments: Array.isArray(body.attachments) ? body.attachments : undefined,
+        imagePaths: Array.isArray(body.imagePaths) ? body.imagePaths : undefined,
+        overrideHostId: body.overrideHostId,
+        overrideEngine: body.overrideEngine,
+        overrideModel: body.overrideModel?.trim() || undefined,
+        overrideEffort: body.overrideEffort || undefined,
+        overridePolicy: body.overridePolicy,
+      });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : '加入队列失败' });
+    }
+  });
+
+  app.delete('/api/threads/:id/queue/:queueId', { preHandler: requireAuth }, async (req) => {
+    const { id, queueId } = req.params as { id: string; queueId: string };
+    return dispatcher.cancelQueuedPrompt(id, queueId);
+  });
+
   app.post('/api/approvals/:id', { preHandler: requireAuth }, async (req, reply) => {
     const { id } = req.params as { id: string };
     const body = (req.body || {}) as { approved: boolean };

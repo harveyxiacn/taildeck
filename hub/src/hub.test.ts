@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { parseHubAgentProcesses, parseMetricsOutput } from './discovery.js';
 import { createTailDeckHubServer } from './server.js';
 
 test('TailDeck Hub: auth, pairing, device revocation, node registration & HTTP proxy', async () => {
@@ -148,10 +149,61 @@ test('TailDeck Hub: auth, pairing, device revocation, node registration & HTTP p
       headers: { authorization: `Bearer ${deviceToken}` },
     });
     assert.equal(revokedRes.statusCode, 401);
+
+    // 8. Process Guardian kill route enforces auth & 404 on unknown machine
+    const killUnauth = await ctx.app.inject({
+      method: 'POST',
+      url: '/hub/api/machines/no-such-node/processes/kill',
+      payload: { killOrphansOnly: true },
+    });
+    assert.equal(killUnauth.statusCode, 401);
+
+    const killMissing = await ctx.app.inject({
+      method: 'POST',
+      url: '/hub/api/machines/no-such-node/processes/kill',
+      headers: { authorization: `Bearer ${adminSecret}` },
+      payload: { killOrphansOnly: true },
+    });
+    assert.equal(killMissing.statusCode, 404);
   } finally {
     await ctx.close();
     mockServer.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
     delete process.env.TAILDECK_HUB_DISABLE_TAILSCALE;
   }
+});
+
+test('TailDeck Hub: parseHubAgentProcesses & parseMetricsOutput distinguish TD_PID managed, interactive tty, and detached orphans', () => {
+  const sample = [
+    'HOST=phoenix',
+    'USER=harvey',
+    'DISK=130G|193G|63G|68%',
+    'AGENTS_BEGIN',
+    'TD_PID 500',
+    '500 1 ? 00:05 0.0 0.0 sh -c td_pid=/tmp/taildeck-agent-x.pid',
+    '501 500 ? 00:05 2.5 1.1 /home/harvey/.local/bin/claude -p --model claude-opus-5-6',
+    '600 1 pts/0 00:10 1.0 0.5 /home/harvey/.local/bin/codex',
+    '700 1 ? 01:20 0.8 0.9 node /opt/codex/bin/codex.js exec "orphan"',
+    '800 1 ? 10-00:00 0.0 0.1 node /home/harvey/.local/tmp/claude-1002/serve.cjs 4190',
+    '801 1 pts/0 00:00 0.0 0.0 grep claude',
+    'AGENTS_END',
+  ].join('\n');
+
+  const metrics = parseMetricsOutput('oracle-phoenix', sample);
+  assert.equal(metrics.hostname, 'phoenix');
+  assert.equal(metrics.diskPct, 68);
+  assert.ok(Array.isArray(metrics.agentProcesses));
+  const byPid = new Map(metrics.agentProcesses.map((p) => [p.pid, p]));
+  assert.equal(byPid.size, 3, 'serve.cjs, grep, and sh wrapper must be excluded');
+  assert.equal(byPid.get(501)?.managedByTailDeck, true);
+  assert.equal(byPid.get(501)?.orphan, false);
+  assert.equal(byPid.get(600)?.managedByTailDeck, false);
+  assert.equal(byPid.get(600)?.orphan, false, 'interactive pts/0 must not be flagged orphan');
+  assert.equal(byPid.get(700)?.managedByTailDeck, false);
+  assert.equal(byPid.get(700)?.orphan, true, 'detached non-managed codex is orphan');
+
+  // Direct parseHubAgentProcesses check
+  const direct = parseHubAgentProcesses('900 1 - 00:01 0.1 0.1 /usr/local/bin/claude -p');
+  assert.equal(direct.length, 1);
+  assert.equal(direct[0].orphan, true);
 });
